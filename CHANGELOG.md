@@ -2,6 +2,16 @@
 
 All notable changes to **Pyxross Workshop** are documented in this file.
 
+## [0.9.5] - 2026-12-04
+
+### Added
+- **Embedded MCP (Model Context Protocol) Server:** built-in, zero-extra-dependency MCP server bundled directly inside Pyxross Workshop for live GUI and headless automation:
+  - **Streamable HTTP Transport (`127.0.0.1:<port>/mcp`):** runs on a lightweight localhost-only background thread and dispatches directly onto the live `winit` main thread via `EventLoopProxy`, so edits render in real time and integrate cleanly with `UndoStack` (`Ctrl+Z` / `Ctrl+Y`).
+  - **CLI Stdio & Headless Mode (`pyxross --mcp`):** automatically proxies into a running GUI instance when available, or runs headlessly against `ProjectStore` when no GUI is open (or with `--headless`).
+  - **Editor Options Persistence & Setup:** added an **Embedded MCP Server** enable toggle (persisted in `editor_options.json` across restarts), port selector (default `17842`), live status indicator, and one-click **Copy MCP Config JSON** button in **Edit → Editor Options**.
+  - **Comprehensive Tool & Resource Catalog (45+ tools, 3 resources):** project tabs & canvas resize, PNG visual snapshots (`canvas_snapshot`, `anim_render_frame`) and pixel inspection, batch pixel/blit/brush/shape/fill/text/color-replace drawing, layer & group management, selection & RotSprite/CleanEdge/Rotxel/PyxRot transforms, tile palette & live tilemap write-back, animation sequences & playback, palettes & colors, PNG/GIF/Spritesheet/Pyxel/Aseprite import/export, and `img2pixel_convert` (with `preset_path` JSON preset loading).
+- **MCP Integration Guide:** added `docs/MCP.md` covering Streamable HTTP and stdio client setup.
+
 ## [0.9.4] - 2026-11-26
 
 ### Added

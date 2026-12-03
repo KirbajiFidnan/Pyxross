@@ -138,8 +138,15 @@ use theme::ThemeManager;
 use toolbar::{ToolbarEvent, ToolbarWidget};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
+
+/// Custom events sent to the main `winit` event loop from background threads.
+#[derive(Debug, Clone, Copy)]
+enum AppEvent {
+    /// Wake the main thread to drain pending embedded MCP JSON-RPC requests.
+    McpWakeup,
+}
 use workspace_persistence::WorkspaceLayoutV1;
 use workspace_runtime::{
     WorkspacePanelAction, WorkspacePanelCoordinator, WorkspacePanelState, WORKSPACE_PANEL_IDS,
@@ -286,10 +293,13 @@ fn import_document_name(path: &std::path::Path) -> String {
 }
 
 pub fn run() {
-    let event_loop = EventLoop::new().expect("Failed to create event loop");
-    event_loop
-        .run_app(&mut App::new_empty())
-        .expect("Event loop failed");
+    let event_loop = EventLoop::<AppEvent>::with_user_event()
+        .build()
+        .expect("Failed to create event loop");
+    let proxy = event_loop.create_proxy();
+    let mut app = App::new_empty();
+    app.event_loop_proxy = Some(proxy);
+    event_loop.run_app(&mut app).expect("Event loop failed");
 }
 
 struct App {
@@ -354,6 +364,12 @@ struct App {
     /// Shared cells for the floating "Editor Options" panel (id 219).
     editor_options_host: dock_editor_options_panel::EditorOptionsHost,
     editor_options: dock_editor_options_panel::EditorOptions,
+    /// Wakeup proxy for the main `winit` event loop (used by the embedded MCP server).
+    event_loop_proxy: Option<EventLoopProxy<AppEvent>>,
+    /// Embedded localhost MCP Streamable HTTP server (running iff `editor_options.mcp_enabled`).
+    mcp_server: Option<crate::mcp::EmbeddedMcpServer>,
+    /// Last bind/start error from the embedded MCP server, if any.
+    mcp_last_error: Option<String>,
     credits_host: dock_credits_panel::CreditsHost,
     img2pixel_host: std::rc::Rc<std::cell::RefCell<dock_img2pixel_panel::Img2PixelHost>>,
     import_banner_host: std::rc::Rc<std::cell::RefCell<dock_import_banner_panel::ImportBannerHost>>,
@@ -699,6 +715,9 @@ impl App {
             keybindings_host: dock_keybindings_panel::KeybindingsHost::new(&keymap),
             editor_options_host,
             editor_options,
+            event_loop_proxy: None,
+            mcp_server: None,
+            mcp_last_error: None,
             credits_host: dock_credits_panel::CreditsHost::default(),
             img2pixel_host: std::rc::Rc::new(std::cell::RefCell::new(
                 dock_img2pixel_panel::Img2PixelHost::default(),
@@ -1960,13 +1979,14 @@ impl App {
         let panel_id =
             panel_dock::PanelId::new(dock_editor_options_panel::EDITOR_OPTIONS_PANEL_ID);
         *self.editor_options_host.options.borrow_mut() = self.editor_options.clone();
+        self.refresh_mcp_ui_status();
         if self.panel_dock.placement(panel_id).is_some() {
             self.panel_dock.raise_floating(panel_id);
             return;
         }
         let floating_rect = egui::Rect::from_min_size(
             egui::pos2(300.0, 160.0),
-            egui::vec2(360.0, 150.0),
+            egui::vec2(400.0, 300.0),
         );
         let spec = dock_editor_options_panel::editor_options_panel_spec(
             &self.editor_options_host,
@@ -1983,12 +2003,103 @@ impl App {
         for event in self.editor_options_host.take_events() {
             match event {
                 dock_editor_options_panel::EditorOptionsEvent::Changed(opts) => {
+                    let mcp_changed = opts.mcp_enabled != self.editor_options.mcp_enabled
+                        || opts.mcp_port != self.editor_options.mcp_port;
                     self.editor_options = opts;
                     self.editor_options.save_user();
+                    if mcp_changed {
+                        self.sync_mcp_server();
+                    }
                 }
                 dock_editor_options_panel::EditorOptionsEvent::Close => {
                     let _ = self.panel_dock.remove_spec(panel_id);
                 }
+            }
+        }
+    }
+
+    fn refresh_mcp_ui_status(&self) {
+        let status = match &self.mcp_server {
+            Some(srv) => dock_editor_options_panel::McpUiStatus {
+                running: true,
+                port: srv.port(),
+                requests_served: srv.requests_served(),
+                last_error: None,
+            },
+            None => dock_editor_options_panel::McpUiStatus {
+                running: false,
+                port: self.editor_options.mcp_port,
+                requests_served: 0,
+                last_error: self.mcp_last_error.clone(),
+            },
+        };
+        *self.editor_options_host.mcp_status.borrow_mut() = status;
+    }
+
+    fn sync_mcp_server(&mut self) {
+        if !self.editor_options.mcp_enabled {
+            if let Some(srv) = self.mcp_server.take() {
+                srv.stop();
+            }
+            self.mcp_last_error = None;
+            self.refresh_mcp_ui_status();
+            return;
+        }
+
+        let desired_port = self.editor_options.mcp_port;
+        if let Some(existing) = &self.mcp_server {
+            if existing.port() == desired_port {
+                self.refresh_mcp_ui_status();
+                return;
+            }
+        }
+        if let Some(old) = self.mcp_server.take() {
+            old.stop();
+        }
+
+        let proxy = self.event_loop_proxy.clone();
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+            if let Some(p) = &proxy {
+                let _ = p.send_event(AppEvent::McpWakeup);
+            }
+        });
+
+        match crate::mcp::EmbeddedMcpServer::start(desired_port, wake) {
+            Ok(srv) => {
+                self.mcp_server = Some(srv);
+                self.mcp_last_error = None;
+            }
+            Err(e) => {
+                self.mcp_last_error = Some(e);
+            }
+        }
+        self.refresh_mcp_ui_status();
+    }
+
+    fn drain_mcp_requests(&mut self) {
+        let pending = match &self.mcp_server {
+            Some(srv) => srv.receiver().try_drain(),
+            None => return,
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let mut any_mutated = false;
+        for call in pending {
+            let (resp, mutated) =
+                crate::mcp::executor::handle_jsonrpc(&mut self.projects, call.request);
+            any_mutated |= mutated;
+            let _ = call.reply.send(resp);
+        }
+        self.refresh_mcp_ui_status();
+        if any_mutated {
+            self.texture_dirty = true;
+            if self.projects.active_id().is_some() {
+                self.sync_anim_delays();
+            }
+            self.update_title();
+            if let Some(w) = &self.window {
+                w.request_redraw();
             }
         }
     }
@@ -13458,7 +13569,7 @@ fn load_app_window_icon() -> Option<winit::window::Icon> {
     winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<AppEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -13590,7 +13701,16 @@ impl ApplicationHandler for App {
         // Event-driven redraws: sleep when idle, wake on input or when
         // `needs_continuous_redraw` schedules the next frame.
         event_loop.set_control_flow(ControlFlow::Wait);
+        self.sync_mcp_server();
         self.service_pending_native_hosts(event_loop);
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
+        match event {
+            AppEvent::McpWakeup => {
+                self.drain_mcp_requests();
+            }
+        }
     }
 
     fn window_event(
@@ -13697,9 +13817,13 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.exit_requested {
+            if let Some(srv) = self.mcp_server.take() {
+                srv.stop();
+            }
             event_loop.exit();
             return;
         }
+        self.drain_mcp_requests();
         self.native_host_retirement.advance();
         self.apply_deferred_workspace_actions();
         self.service_pending_native_hosts(event_loop);

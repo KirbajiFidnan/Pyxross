@@ -796,6 +796,24 @@ const APP_OWNERSHIP: &[AppOwnership] = &[
         rationale: "floating unsaved-changes guard modal host is shell-global",
         lifecycle: "opened when closing dirty projects or exiting",
     },
+    AppOwnership {
+        field: "event_loop_proxy",
+        owner: AppOwner::ShellGlobal,
+        rationale: "winit event loop wakeup proxy shared by shell-level background threads",
+        lifecycle: "installed once when creating the event loop in ui::run",
+    },
+    AppOwnership {
+        field: "mcp_server",
+        owner: AppOwner::ShellGlobal,
+        rationale: "embedded localhost MCP server serves the entire shell and open project store",
+        lifecycle: "started/stopped from EditorOptions::mcp_enabled and stopped cleanly on exit",
+    },
+    AppOwnership {
+        field: "mcp_last_error",
+        owner: AppOwner::ShellGlobal,
+        rationale: "last bind/start error from the shell-level embedded MCP server",
+        lifecycle: "updated whenever sync_mcp_server starts or stops the server",
+    },
 ];
 
 fn app_field_names(source: &str) -> BTreeSet<String> {

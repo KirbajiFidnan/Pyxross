@@ -13,6 +13,7 @@
 pub mod core;
 pub mod input;
 pub mod io;
+pub mod mcp;
 pub mod platform;
 pub mod render;
 pub mod ui;
