@@ -59,7 +59,7 @@ Instead of treating animations, tilesets, and sprites as disconnected files, Pyx
 - **Image-to-Pixel Pipeline:** Convert reference photos or high-res art directly into crisp pixel art with sampling, K-means palette extraction, dithering, zoomable preview, and reusable `.json` presets.
 
 <p align="center">
-  <img src="docs/media/pyxross-img2pixel-demo.gif" alt="Pyxross Workshop Image-to-Pixel workflow: converting a photo into vibrant 160x214 32-color Bayer-dithered pixel art" width="880">
+  <img src="docs/media/pyxross-img2pixel-demo.gif" alt="Pyxross Workshop Image-to-Pixel workflow: live interactive conversion of a photo into vibrant 32-color Bayer-dithered pixel art" width="880">
 </p>
 
 ### 📦 Formats & Interoperability
