@@ -58,6 +58,10 @@ Instead of treating animations, tilesets, and sprites as disconnected files, Pyx
 - **Structure-Preserving Rotation:** Free rotation and scaling powered by **RotSprite**, **CleanEdge**, and **Rotxel**, alongside exact 90°/180°/270° and flip operations.
 - **Image-to-Pixel Pipeline:** Convert reference photos or high-res art directly into crisp pixel art with sampling, K-means palette extraction, dithering, zoomable preview, and reusable `.json` presets.
 
+<p align="center">
+  <img src="docs/media/pyxross-img2pixel-demo.gif" alt="Pyxross Workshop Image-to-Pixel workflow: converting a photo into vibrant 160x214 32-color Bayer-dithered pixel art" width="880">
+</p>
+
 ### 📦 Formats & Interoperability
 - **Native `.pyxross` Archive:** Single-file ZIP project format (plus directory projects) with autosave and crash recovery.
 - **Aseprite (`.ase` / `.aseprite`):** Import and export layers, groups, tags, and animation frames.
