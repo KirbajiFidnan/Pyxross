@@ -1,13 +1,16 @@
 //! Visual inspection tools: PNG canvas snapshots (for multimodal AI vision)
 //! and exact pixel reading.
 
+use std::collections::HashMap;
+
 use serde_json::{json, Value};
 
 use crate::core::buffer::PixelBuffer;
+use crate::core::color::Color;
 use crate::core::math::Rect2i;
 use crate::core::png_codec::encode_png;
 use crate::mcp::protocol::{ToolCallResult, ToolDef};
-use crate::mcp::tools::{color_to_hex, parse_optional_rect, resolve_layer_id};
+use crate::mcp::tools::{color_to_hex, parse_region_or_rect, region_grid_json, resolve_layer_id};
 use crate::ui::project::{ProjectSession, ProjectStore};
 
 pub fn defs() -> Vec<ToolDef> {
@@ -20,6 +23,14 @@ pub fn defs() -> Vec<ToolDef> {
                 "properties": {
                     "layer_id": { "type": "integer", "description": "Optional: snapshot only this layer instead of full composite." },
                     "layer_name": { "type": "string", "description": "Optional: snapshot only this named layer." },
+                    "region": {
+                        "type": "object",
+                        "properties": {
+                            "col": { "type": "integer", "minimum": 0 },
+                            "row": { "type": "integer", "minimum": 0 }
+                        },
+                        "description": "Optional region cell {col, row} (takes precedence over rect)."
+                    },
                     "rect": {
                         "type": "object",
                         "properties": {
@@ -38,12 +49,20 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "canvas_read_pixels",
-            description: "Read exact RGBA pixel values (hex strings #rrggbbaa) from the composite canvas or a specific layer within a rectangle.",
+            description: "Read exact RGBA pixel values (hex strings #rrggbbaa) from the composite canvas or a specific layer within a region {col, row} or rectangle.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "layer_id": { "type": "integer" },
                     "layer_name": { "type": "string" },
+                    "region": {
+                        "type": "object",
+                        "properties": {
+                            "col": { "type": "integer", "minimum": 0 },
+                            "row": { "type": "integer", "minimum": 0 }
+                        },
+                        "description": "Optional region cell {col, row} (takes precedence over rect)."
+                    },
                     "rect": {
                         "type": "object",
                         "properties": {
@@ -54,6 +73,62 @@ pub fn defs() -> Vec<ToolDef> {
                         }
                     },
                     "non_transparent_only": { "type": "boolean", "description": "If true, return compact list of [x, y, hex] for pixels with alpha > 0 instead of a full 2D grid." }
+                }
+            }),
+        },
+        ToolDef {
+            name: "canvas_inspect_ascii",
+            description: "Inspect exact pixel layout and exact hex colors as a compact 2D ASCII character grid + color legend ('.' = transparent; A-Z/a-z/0-9 assigned by color frequency). Ideal for pixel-exact AI inspection alongside canvas_snapshot.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "layer_id": { "type": "integer" },
+                    "layer_name": { "type": "string" },
+                    "region": {
+                        "type": "object",
+                        "properties": {
+                            "col": { "type": "integer", "minimum": 0 },
+                            "row": { "type": "integer", "minimum": 0 }
+                        },
+                        "description": "Optional region cell {col, row} (takes precedence over rect)."
+                    },
+                    "rect": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "width": { "type": "integer" },
+                            "height": { "type": "integer" }
+                        }
+                    }
+                }
+            }),
+        },
+        ToolDef {
+            name: "canvas_analyze",
+            description: "Analyze canvas structure: region grid, tight non-transparent bounding box, opaque/transparent pixel counts, top color histogram, and list of occupied (non-empty) region cells.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "layer_id": { "type": "integer" },
+                    "layer_name": { "type": "string" },
+                    "region": {
+                        "type": "object",
+                        "properties": {
+                            "col": { "type": "integer", "minimum": 0 },
+                            "row": { "type": "integer", "minimum": 0 }
+                        }
+                    },
+                    "rect": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "width": { "type": "integer" },
+                            "height": { "type": "integer" }
+                        }
+                    },
+                    "max_colors": { "type": "integer", "minimum": 1, "maximum": 256, "description": "Maximum colors in histogram (default: 32)." }
                 }
             }),
         },
@@ -81,7 +156,7 @@ pub fn handle(
         "canvas_snapshot" => {
             let proj = store.current();
             let (cw, ch) = proj.layers.canvas_size();
-            let rect = match parse_optional_rect(args, "rect", cw, ch) {
+            let rect = match parse_region_or_rect(args, cw, ch, proj.tile_size) {
                 Ok(r) => r,
                 Err(e) => return Some((ToolCallResult::error(e), false)),
             };
@@ -109,7 +184,9 @@ pub fn handle(
                         "rect": { "x": rect.x, "y": rect.y, "width": rect.w, "height": rect.h },
                         "scale": scale,
                         "image_width": out_w,
-                        "image_height": out_h
+                        "image_height": out_h,
+                        "tile_size": { "width": proj.tile_size.w, "height": proj.tile_size.h },
+                        "region_grid": region_grid_json(cw, ch, proj.tile_size)
                     });
                     Some((ToolCallResult::image_png(&png_bytes, Some(meta)), false))
                 }
@@ -122,7 +199,7 @@ pub fn handle(
         "canvas_read_pixels" => {
             let proj = store.current();
             let (cw, ch) = proj.layers.canvas_size();
-            let rect = match parse_optional_rect(args, "rect", cw, ch) {
+            let rect = match parse_region_or_rect(args, cw, ch, proj.tile_size) {
                 Ok(r) => r,
                 Err(e) => return Some((ToolCallResult::error(e), false)),
             };
@@ -184,6 +261,286 @@ pub fn handle(
                     false,
                 ))
             }
+        }
+        "canvas_inspect_ascii" => {
+            let proj = store.current();
+            let (cw, ch) = proj.layers.canvas_size();
+            let has_region = args.get("region").is_some_and(|v| !v.is_null());
+            let has_rect = args.get("rect").is_some_and(|v| !v.is_null());
+            if !has_region && !has_rect && (cw > 64 || ch > 64) {
+                return Some((
+                    ToolCallResult::error(format!(
+                        "canvas ({cw}x{ch}) is larger than 64x64; pass 'region' ({{col, row}}) or 'rect' ({{x, y, width, height}}) to inspect a sub-area"
+                    )),
+                    false,
+                ));
+            }
+            let rect = match parse_region_or_rect(args, cw, ch, proj.tile_size) {
+                Ok(r) => r,
+                Err(e) => return Some((ToolCallResult::error(e), false)),
+            };
+            let area = (rect.w as usize).saturating_mul(rect.h as usize);
+            if area > 16384 {
+                return Some((
+                    ToolCallResult::error(format!(
+                        "inspection area ({}x{} = {area} px) exceeds 128x128 (16384 px) limit; pass a smaller 'region' or 'rect'",
+                        rect.w, rect.h
+                    )),
+                    false,
+                ));
+            }
+            let src_buf = match get_source_buffer(proj, args) {
+                Ok(b) => b,
+                Err(e) => return Some((ToolCallResult::error(e), false)),
+            };
+
+            let mut color_counts: HashMap<[u8; 4], usize> = HashMap::new();
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            let mut non_transparent = 0usize;
+
+            for py in rect.y..(rect.y + rect.h) {
+                for px in rect.x..(rect.x + rect.w) {
+                    if let Some(c) = src_buf.get_pixel(px as usize, py as usize) {
+                        if c.a > 0 {
+                            non_transparent += 1;
+                            *color_counts.entry([c.r, c.g, c.b, c.a]).or_insert(0) += 1;
+                            min_x = min_x.min(px);
+                            min_y = min_y.min(py);
+                            max_x = max_x.max(px);
+                            max_y = max_y.max(py);
+                        }
+                    }
+                }
+            }
+
+            let mut sorted_colors: Vec<([u8; 4], usize)> = color_counts.into_iter().collect();
+            sorted_colors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            const SYMBOLS: &[u8] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}|;:,<>?/~";
+            let mut color_to_char: HashMap<[u8; 4], char> = HashMap::new();
+            let mut legend = serde_json::Map::new();
+            let mut overflow = false;
+            for (idx, (rgba, count)) in sorted_colors.iter().enumerate() {
+                let ch = if idx < SYMBOLS.len() - 1 {
+                    SYMBOLS[idx] as char
+                } else {
+                    overflow = true;
+                    '~'
+                };
+                color_to_char.insert(*rgba, ch);
+                if idx < SYMBOLS.len() - 1 {
+                    let c = Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
+                    legend.insert(
+                        ch.to_string(),
+                        json!({ "hex": color_to_hex(c), "count": count }),
+                    );
+                }
+            }
+
+            let mut rows = Vec::with_capacity(rect.h as usize);
+            for py in rect.y..(rect.y + rect.h) {
+                let mut line = String::with_capacity(rect.w as usize);
+                for px in rect.x..(rect.x + rect.w) {
+                    let c = src_buf
+                        .get_pixel(px as usize, py as usize)
+                        .unwrap_or_default();
+                    if c.a == 0 {
+                        line.push('.');
+                    } else {
+                        let ch = color_to_char
+                            .get(&[c.r, c.g, c.b, c.a])
+                            .copied()
+                            .unwrap_or('~');
+                        line.push(ch);
+                    }
+                }
+                rows.push(line);
+            }
+
+            let bbox = if non_transparent > 0 {
+                json!({
+                    "x": min_x,
+                    "y": min_y,
+                    "width": max_x - min_x + 1,
+                    "height": max_y - min_y + 1
+                })
+            } else {
+                Value::Null
+            };
+
+            let mut payload = json!({
+                "origin": { "x": rect.x, "y": rect.y },
+                "width": rect.w,
+                "height": rect.h,
+                "non_transparent_pixels": non_transparent,
+                "unique_colors": sorted_colors.len(),
+                "bounding_box": bbox,
+                "legend": legend,
+                "rows": rows
+            });
+            if overflow {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert(
+                        "warning".to_owned(),
+                        json!("more than 88 unique colors; least frequent colors mapped to '~'"),
+                    );
+                }
+            }
+            Some((ToolCallResult::json(&payload), false))
+        }
+        "canvas_analyze" => {
+            let proj = store.current();
+            let (cw, ch) = proj.layers.canvas_size();
+            let rect = match parse_region_or_rect(args, cw, ch, proj.tile_size) {
+                Ok(r) => r,
+                Err(e) => return Some((ToolCallResult::error(e), false)),
+            };
+            let max_colors = args
+                .get("max_colors")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(32)
+                .clamp(1, 256) as usize;
+            let src_buf = match get_source_buffer(proj, args) {
+                Ok(b) => b,
+                Err(e) => return Some((ToolCallResult::error(e), false)),
+            };
+
+            let mut color_counts: HashMap<[u8; 4], usize> = HashMap::new();
+            let mut opaque_pixels = 0usize;
+            let mut transparent_pixels = 0usize;
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+
+            for py in rect.y..(rect.y + rect.h) {
+                for px in rect.x..(rect.x + rect.w) {
+                    if let Some(c) = src_buf.get_pixel(px as usize, py as usize) {
+                        if c.a > 0 {
+                            opaque_pixels += 1;
+                            *color_counts.entry([c.r, c.g, c.b, c.a]).or_insert(0) += 1;
+                            min_x = min_x.min(px);
+                            min_y = min_y.min(py);
+                            max_x = max_x.max(px);
+                            max_y = max_y.max(py);
+                        } else {
+                            transparent_pixels += 1;
+                        }
+                    }
+                }
+            }
+
+            let unique_colors = color_counts.len();
+            let mut sorted_colors: Vec<([u8; 4], usize)> = color_counts.into_iter().collect();
+            sorted_colors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            sorted_colors.truncate(max_colors);
+
+            let denom = opaque_pixels.max(1) as f64;
+            let histogram: Vec<Value> = sorted_colors
+                .iter()
+                .map(|(rgba, count)| {
+                    let c = Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
+                    let pct = ((*count as f64) * 10000.0 / denom).round() / 100.0;
+                    json!({
+                        "hex": color_to_hex(c),
+                        "r": c.r,
+                        "g": c.g,
+                        "b": c.b,
+                        "a": c.a,
+                        "count": count,
+                        "percent": pct
+                    })
+                })
+                .collect();
+
+            let tw = proj.tile_size.w.max(1) as usize;
+            let th = proj.tile_size.h.max(1) as usize;
+            let grid_cols = cw.div_ceil(tw);
+            let grid_rows = ch.div_ceil(th);
+            let mut occupied_regions = Vec::new();
+            let mut total_occupied = 0usize;
+            for row in 0..grid_rows {
+                for col in 0..grid_cols {
+                    let rx = col * tw;
+                    let ry = row * th;
+                    let rw = tw.min(cw.saturating_sub(rx));
+                    let rh = th.min(ch.saturating_sub(ry));
+                    if rw == 0 || rh == 0 {
+                        continue;
+                    }
+                    let mut pcount = 0usize;
+                    let mut rmin_x = usize::MAX;
+                    let mut rmin_y = usize::MAX;
+                    let mut rmax_x = 0usize;
+                    let mut rmax_y = 0usize;
+                    for py in ry..(ry + rh) {
+                        for px in rx..(rx + rw) {
+                            if let Some(c) = src_buf.get_pixel(px, py) {
+                                if c.a > 0 {
+                                    pcount += 1;
+                                    rmin_x = rmin_x.min(px);
+                                    rmin_y = rmin_y.min(py);
+                                    rmax_x = rmax_x.max(px);
+                                    rmax_y = rmax_y.max(py);
+                                }
+                            }
+                        }
+                    }
+                    if pcount > 0 {
+                        total_occupied += 1;
+                        if occupied_regions.len() < 512 {
+                            occupied_regions.push(json!({
+                                "col": col,
+                                "row": row,
+                                "region_index": row * grid_cols + col,
+                                "x": rx,
+                                "y": ry,
+                                "width": rw,
+                                "height": rh,
+                                "pixel_count": pcount,
+                                "bbox": {
+                                    "x": rmin_x,
+                                    "y": rmin_y,
+                                    "width": rmax_x - rmin_x + 1,
+                                    "height": rmax_y - rmin_y + 1
+                                }
+                            }));
+                        }
+                    }
+                }
+            }
+
+            let bbox = if opaque_pixels > 0 {
+                json!({
+                    "x": min_x,
+                    "y": min_y,
+                    "width": max_x - min_x + 1,
+                    "height": max_y - min_y + 1
+                })
+            } else {
+                Value::Null
+            };
+
+            Some((
+                ToolCallResult::json(&json!({
+                    "canvas": { "width": cw, "height": ch },
+                    "tile_size": { "width": proj.tile_size.w, "height": proj.tile_size.h },
+                    "region_grid": region_grid_json(cw, ch, proj.tile_size),
+                    "analyzed_rect": { "x": rect.x, "y": rect.y, "width": rect.w, "height": rect.h },
+                    "bounding_box": bbox,
+                    "opaque_pixels": opaque_pixels,
+                    "transparent_pixels": transparent_pixels,
+                    "unique_colors": unique_colors,
+                    "color_histogram": histogram,
+                    "occupied_regions": occupied_regions,
+                    "total_occupied_regions": total_occupied
+                })),
+                false,
+            ))
         }
         "anim_render_frame" => {
             let proj = store.current();

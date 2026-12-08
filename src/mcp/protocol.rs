@@ -202,6 +202,18 @@ pub fn initialize_result(client_protocol: Option<&str>) -> Value {
             "name": SERVER_NAME,
             "version": SERVER_VERSION
         },
-        "instructions": "Pyxross Workshop embedded MCP server. Use project_get_info and canvas_snapshot to inspect the live pixel canvas, draw_* / layer_* / selection_* / tile_* / anim_* / palette_* tools to edit (every mutation is recorded on the undo stack), and export_* / import_* / img2pixel_convert for I/O."
+        "instructions": concat!(
+            "Pyxross Workshop embedded MCP server (every edit is recorded on the undo stack).\n\n",
+            "REGION = FRAME MODEL:\n",
+            "- tile_width x tile_height defines the Region (cell/frame) size on the unified canvas (cols = canvas_w / tile_w, rows = canvas_h / tile_h). ",
+            "Each region cell (col, row) maps to pixel rect (col * tile_w, row * tile_h, tile_w, tile_h).\n",
+            "- Rule for spritesheets & single assets: ALWAYS set tile_width and tile_height equal to one frame's dimensions in project_new or import_png (or adjust via project_set_tile_size). ",
+            "Example: 9 frames of 160x224 -> canvas 1440x224, tile_width: 160, tile_height: 224 (9x1 region grid). Never leave default 16x16 and define arbitrary custom-rect frames.\n\n",
+            "RECOMMENDED AI PIXEL-ART WORKFLOW:\n",
+            "- Inspect structure: project_get_info + canvas_analyze (occupied regions, color histogram, tight bbox).\n",
+            "- Inspect visually: canvas_snapshot(region={col,row}, scale=4, checkerboard=true, grid=true) for visual overview AND canvas_inspect_ascii(region={col,row}) for pixel-exact coordinates & exact hex colors.\n",
+            "- Draw precisely: use draw_ascii_grid (palette legend + 2D character grid) to draw complete sprites/tiles in one undoable call without coordinate math errors, or draw_* primitives.\n",
+            "- Animate cleanly: use anim_add_frames with region {col, row} or {region_index} addressing."
+        )
     })
 }

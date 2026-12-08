@@ -4,10 +4,11 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
+use crate::core::model::AnimationSet;
 use crate::core::tilemap::TileSize;
 use crate::io;
 use crate::mcp::protocol::{ToolCallResult, ToolDef};
-use crate::mcp::tools::project_summary_json;
+use crate::mcp::tools::{project_summary_json, region_grid_json, sync_animation_controller};
 use crate::ui::project::{CloseProject, ProjectId, ProjectStore};
 
 pub fn defs() -> Vec<ToolDef> {
@@ -29,15 +30,28 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "project_new",
-            description: "Create and activate a new pixel-art project tab with specified canvas dimensions and tile size.",
+            description: "Create and activate a new pixel-art project tab with specified canvas dimensions and region/frame tile size. Always set tile_width and tile_height equal to one sprite/frame cell.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Project display name (default: 'Untitled')." },
                     "width": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Canvas width in pixels (default: 64)." },
                     "height": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Canvas height in pixels (default: 64)." },
-                    "tile_width": { "type": "integer", "minimum": 1, "maximum": 512, "description": "Tile grid width (default: 16)." },
-                    "tile_height": { "type": "integer", "minimum": 1, "maximum": 512, "description": "Tile grid height (default: 16)." }
+                    "tile_width": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Region / frame cell width in pixels (default: 16). Each tile cell represents one sprite region or animation frame." },
+                    "tile_height": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Region / frame cell height in pixels (default: 16). Each tile cell represents one sprite region or animation frame." },
+                    "create_default_animation": { "type": "boolean", "description": "If true, populate a default 4-frame 'Animation 1' from top-left regions (default: false — starts with an empty animation sequence)." }
+                }
+            }),
+        },
+        ToolDef {
+            name: "project_set_tile_size",
+            description: "Update the active project's region/frame tile_size (tile_width x tile_height), resizing any layer tilemaps to match and returning the new region_grid and any alignment warnings.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["tile_width", "tile_height"],
+                "properties": {
+                    "tile_width": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "New region / frame cell width in pixels." },
+                    "tile_height": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "New region / frame cell height in pixels." }
                 }
             }),
         },
@@ -86,7 +100,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "canvas_resize",
-            description: "Resize the active project's canvas in pixels, optionally offsetting existing pixels.",
+            description: "Resize the active project's canvas in pixels, optionally offsetting existing pixels and/or updating tile_width / tile_height atomically.",
             input_schema: json!({
                 "type": "object",
                 "required": ["width", "height"],
@@ -94,7 +108,9 @@ pub fn defs() -> Vec<ToolDef> {
                     "width": { "type": "integer", "minimum": 1, "maximum": 4096 },
                     "height": { "type": "integer", "minimum": 1, "maximum": 4096 },
                     "offset_x": { "type": "integer", "description": "Horizontal pixel offset for existing content (default: 0)." },
-                    "offset_y": { "type": "integer", "description": "Vertical pixel offset for existing content (default: 0)." }
+                    "offset_y": { "type": "integer", "description": "Vertical pixel offset for existing content (default: 0)." },
+                    "tile_width": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Optional: atomically update region/frame tile_width." },
+                    "tile_height": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Optional: atomically update region/frame tile_height." }
                 }
             }),
         },
@@ -165,18 +181,104 @@ pub fn handle(
             }
             let tw = args.get("tile_width").and_then(|v| v.as_u64()).unwrap_or(16) as u32;
             let th = args.get("tile_height").and_then(|v| v.as_u64()).unwrap_or(16) as u32;
+            let create_default_anim = args
+                .get("create_default_animation")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let _ = store.new_project(proj_name, width, height);
             let proj = store.current_mut();
             proj.tile_size = TileSize::new(tw.max(1), th.max(1));
-            let (anims, ctrl) = crate::ui::project::default_animation_set_for_canvas(
-                width,
-                height,
-                proj.tile_size,
-            );
-            proj.animations = anims;
-            proj.animation = ctrl;
+            if create_default_anim {
+                let (anims, ctrl) = crate::ui::project::default_animation_set_for_canvas(
+                    width,
+                    height,
+                    proj.tile_size,
+                );
+                proj.animations = anims;
+                proj.animation = ctrl;
+            } else {
+                proj.animations = AnimationSet::new();
+                sync_animation_controller(proj);
+            }
             Some((
                 ToolCallResult::json(&project_summary_json(store.current())),
+                true,
+            ))
+        }
+        "project_set_tile_size" => {
+            let Some(tw) = args.get("tile_width").and_then(|v| v.as_u64()) else {
+                return Some((ToolCallResult::error("tile_width is required"), false));
+            };
+            let Some(th) = args.get("tile_height").and_then(|v| v.as_u64()) else {
+                return Some((ToolCallResult::error("tile_height is required"), false));
+            };
+            if tw == 0 || th == 0 || tw > 4096 || th > 4096 {
+                return Some((
+                    ToolCallResult::error("tile_width and tile_height must be in 1..=4096"),
+                    false,
+                ));
+            }
+            let new_tile = TileSize::new(tw as u32, th as u32);
+            let proj = store.current_mut();
+            let (cw, ch) = proj.layers.canvas_size();
+            proj.tile_size = new_tile;
+
+            let tm_cols = (cw as u32).div_ceil(new_tile.w).max(1);
+            let tm_rows = (ch as u32).div_ceil(new_tile.h).max(1);
+            for layer in proj.layers.iter_mut() {
+                if let Some(ref mut tm) = layer.tilemap {
+                    tm.tile_size = new_tile;
+                    tm.resize(tm_cols, tm_rows);
+                }
+                layer.tilemap_cache.borrow_mut().take();
+            }
+
+            let mut warnings = Vec::new();
+            if cw % (new_tile.w as usize) != 0 || ch % (new_tile.h as usize) != 0 {
+                warnings.push(format!(
+                    "canvas ({cw}x{ch}) is not an exact multiple of tile_size ({}x{})",
+                    new_tile.w, new_tile.h
+                ));
+            }
+            let mismatched_tiles = proj
+                .tile_palette
+                .tiles
+                .iter()
+                .filter(|t| u32::from(t.w) != new_tile.w || u32::from(t.h) != new_tile.h)
+                .count();
+            if mismatched_tiles > 0 {
+                warnings.push(format!(
+                    "{mismatched_tiles} existing tile palette entries do not match new tile_size ({}x{})",
+                    new_tile.w, new_tile.h
+                ));
+            }
+            let mut mismatched_frames = 0usize;
+            for seq in proj.animations.iter() {
+                for f in seq.iter() {
+                    let r = f.region.rect;
+                    if r.w != new_tile.w as i32
+                        || r.h != new_tile.h as i32
+                        || r.x % (new_tile.w as i32) != 0
+                        || r.y % (new_tile.h as i32) != 0
+                    {
+                        mismatched_frames += 1;
+                    }
+                }
+            }
+            if mismatched_frames > 0 {
+                warnings.push(format!(
+                    "{mismatched_frames} existing animation frame(s) do not align to new tile_size ({}x{})",
+                    new_tile.w, new_tile.h
+                ));
+            }
+
+            proj.mark_dirty();
+            Some((
+                ToolCallResult::json(&json!({
+                    "tile_size": { "width": new_tile.w, "height": new_tile.h },
+                    "region_grid": region_grid_json(cw, ch, new_tile),
+                    "warnings": warnings
+                })),
                 true,
             ))
         }
@@ -320,6 +422,18 @@ pub fn handle(
             }
             let ox = args.get("offset_x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let oy = args.get("offset_y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let req_tw = args.get("tile_width").and_then(|v| v.as_u64());
+            let req_th = args.get("tile_height").and_then(|v| v.as_u64());
+            if let Some(tw) = req_tw {
+                if tw == 0 || tw > 4096 {
+                    return Some((ToolCallResult::error("tile_width must be in 1..=4096"), false));
+                }
+            }
+            if let Some(th) = req_th {
+                if th == 0 || th > 4096 {
+                    return Some((ToolCallResult::error("tile_height must be in 1..=4096"), false));
+                }
+            }
             let proj = store.current_mut();
             if ox == 0 && oy == 0 {
                 proj.layers.resize_canvas(
@@ -332,12 +446,39 @@ pub fn handle(
                 proj.layers
                     .resize_canvas_with_offset(w as usize, h as usize, (ox, oy), (0, 0));
             }
+            if req_tw.is_some() || req_th.is_some() {
+                let new_tile = TileSize::new(
+                    req_tw.map(|v| v as u32).unwrap_or(proj.tile_size.w),
+                    req_th.map(|v| v as u32).unwrap_or(proj.tile_size.h),
+                );
+                proj.tile_size = new_tile;
+                let tm_cols = (w as u32).div_ceil(new_tile.w).max(1);
+                let tm_rows = (h as u32).div_ceil(new_tile.h).max(1);
+                for layer in proj.layers.iter_mut() {
+                    if let Some(ref mut tm) = layer.tilemap {
+                        tm.tile_size = new_tile;
+                        tm.resize(tm_cols, tm_rows);
+                    }
+                    layer.tilemap_cache.borrow_mut().take();
+                }
+            }
+            let ts = proj.tile_size;
+            let mut warnings = Vec::new();
+            if (w as usize) % (ts.w.max(1) as usize) != 0 || (h as usize) % (ts.h.max(1) as usize) != 0 {
+                warnings.push(format!(
+                    "new canvas ({w}x{h}) is not an exact multiple of tile_size ({}x{})",
+                    ts.w, ts.h
+                ));
+            }
             proj.mark_dirty();
             Some((
                 ToolCallResult::json(&json!({
                     "resized": true,
                     "width": w,
-                    "height": h
+                    "height": h,
+                    "tile_size": { "width": ts.w, "height": ts.h },
+                    "region_grid": region_grid_json(w as usize, h as usize, ts),
+                    "warnings": warnings
                 })),
                 true,
             ))

@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use crate::core::color::Color;
 use crate::core::math::Rect2i;
 use crate::core::model::{BlendMode, LayerId};
+use crate::core::tilemap::TileSize;
 use crate::core::undo::{DeltaRecorder, ReverseDeltaCommand};
 use crate::mcp::protocol::{ToolCallResult, ToolDef};
 use crate::ui::project::{ProjectSession, ProjectStore};
@@ -190,6 +191,69 @@ pub fn parse_optional_rect(
     }
 }
 
+/// Compute the region grid summary for a canvas and tile size.
+pub fn region_grid_json(canvas_w: usize, canvas_h: usize, tile: TileSize) -> Value {
+    let tw = tile.w.max(1) as usize;
+    let th = tile.h.max(1) as usize;
+    let cols = canvas_w / tw;
+    let rows = canvas_h / th;
+    let remainder_x = canvas_w % tw;
+    let remainder_y = canvas_h % th;
+    json!({
+        "cols": cols,
+        "rows": rows,
+        "total_regions": cols * rows,
+        "remainder_x": remainder_x,
+        "remainder_y": remainder_y,
+        "exact_fit": remainder_x == 0 && remainder_y == 0
+    })
+}
+
+/// Parse an optional `region` ({col, row}) or `rect` ({x, y, width, height}) clamped to the canvas.
+/// `region` takes precedence over `rect` when provided.
+pub fn parse_region_or_rect(
+    args: &Value,
+    canvas_w: usize,
+    canvas_h: usize,
+    tile: TileSize,
+) -> Result<Rect2i, String> {
+    if let Some(reg) = args.get("region") {
+        if !reg.is_null() {
+            let col = reg
+                .get("col")
+                .and_then(|v| v.as_u64())
+                .ok_or("region.col required (non-negative integer)")? as i32;
+            let row = reg
+                .get("row")
+                .and_then(|v| v.as_u64())
+                .ok_or("region.row required (non-negative integer)")? as i32;
+            let tw = tile.w.max(1) as i32;
+            let th = tile.h.max(1) as i32;
+            let full = Rect2i::new(0, 0, canvas_w as i32, canvas_h as i32);
+            let req = Rect2i::new(col.saturating_mul(tw), row.saturating_mul(th), tw, th);
+            let inter = req.intersection(full);
+            return if inter.is_empty() {
+                Err(format!(
+                    "region ({col}, {row}) is outside canvas ({canvas_w}x{canvas_h}, tile_size={tw}x{th})"
+                ))
+            } else {
+                Ok(inter)
+            };
+        }
+    }
+    parse_optional_rect(args, "rect", canvas_w, canvas_h)
+}
+
+/// Synchronize a project's live `AnimationController` with its active `AnimationSequence`.
+pub fn sync_animation_controller(proj: &mut ProjectSession) {
+    let delays = proj.effective_frame_delays();
+    let count = proj.sequence().len();
+    let looping = proj.sequence().looping();
+    proj.animation.set_delays(delays);
+    proj.animation.set_frame_count(count);
+    proj.animation.set_looping(looping);
+}
+
 pub fn parse_blend_mode(s: &str) -> Result<BlendMode, String> {
     match s.to_ascii_lowercase().replace(['_', '-', ' '], "").as_str() {
         "normal" => Ok(BlendMode::Normal),
@@ -347,6 +411,7 @@ pub fn project_summary_json(project: &ProjectSession) -> Value {
         "modified": project.modified,
         "canvas": { "width": w, "height": h },
         "tile_size": { "width": project.tile_size.w, "height": project.tile_size.h },
+        "region_grid": region_grid_json(w, h, project.tile_size),
         "active_layer_id": active_layer,
         "layers": layers,
         "animations": animations,

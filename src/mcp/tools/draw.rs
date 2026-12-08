@@ -198,13 +198,56 @@ pub fn defs() -> Vec<ToolDef> {
             }),
         },
         ToolDef {
+            name: "draw_ascii_grid",
+            description: "Draw a 2D pixel sprite or tile in one undoable call using a palette legend (1-char keys -> hex color or null/''/'transparent') and an array of row strings. Eliminates per-pixel coordinate math errors. Supports origin (x, y) or region {col, row}.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["legend", "rows"],
+                "properties": {
+                    "layer_id": { "type": "integer" },
+                    "layer_name": { "type": "string" },
+                    "x": { "type": "integer", "description": "Origin X in pixels (default: 0). Ignored if region is provided." },
+                    "y": { "type": "integer", "description": "Origin Y in pixels (default: 0). Ignored if region is provided." },
+                    "region": {
+                        "type": "object",
+                        "properties": {
+                            "col": { "type": "integer", "minimum": 0 },
+                            "row": { "type": "integer", "minimum": 0 }
+                        },
+                        "description": "Optional region cell {col, row}; auto-computes origin (col * tile_w, row * tile_h)."
+                    },
+                    "legend": {
+                        "type": "object",
+                        "description": "Map of 1-character string keys to hex color ('#rrggbb' / '#rrggbbaa' / [r,g,b,a]) or null / '' / 'transparent'."
+                    },
+                    "rows": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "2D character grid, one string per pixel row."
+                    },
+                    "clear_transparent": {
+                        "type": "boolean",
+                        "description": "If true, transparent legend entries erase existing pixels to [0,0,0,0]; if false (default), they leave existing pixels untouched."
+                    }
+                }
+            }),
+        },
+        ToolDef {
             name: "draw_clear_rect",
-            description: "Clear a rectangular area (or the entire layer if rect is omitted) to fully transparent.",
+            description: "Clear a rectangular area, a region cell {col, row}, or the entire layer (if omitted) to fully transparent.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "layer_id": { "type": "integer" },
                     "layer_name": { "type": "string" },
+                    "region": {
+                        "type": "object",
+                        "properties": {
+                            "col": { "type": "integer", "minimum": 0 },
+                            "row": { "type": "integer", "minimum": 0 }
+                        },
+                        "description": "Optional region cell {col, row} to clear."
+                    },
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
                     "width": { "type": "integer", "minimum": 1 },
@@ -231,6 +274,7 @@ pub fn handle(
         "draw_fill" => Some(handle_draw_fill(store, args)),
         "draw_text" => Some(handle_draw_text(store, args)),
         "draw_replace_color" => Some(handle_draw_replace_color(store, args)),
+        "draw_ascii_grid" => Some(handle_draw_ascii_grid(store, args)),
         "draw_clear_rect" => Some(handle_draw_clear_rect(store, args)),
         _ => None,
     }
@@ -1000,6 +1044,176 @@ fn handle_draw_replace_color(store: &mut ProjectStore, args: &Value) -> (ToolCal
     }
 }
 
+fn handle_draw_ascii_grid(store: &mut ProjectStore, args: &Value) -> (ToolCallResult, bool) {
+    let Some(legend_obj) = args.get("legend").and_then(|v| v.as_object()) else {
+        return (ToolCallResult::error("legend object is required"), false);
+    };
+    let Some(rows_arr) = args.get("rows").and_then(|v| v.as_array()) else {
+        return (ToolCallResult::error("rows array is required"), false);
+    };
+    if rows_arr.is_empty() {
+        return (
+            ToolCallResult::json(&json!({
+                "pixels_written": 0,
+                "width": 0,
+                "height": 0,
+                "origin": { "x": 0, "y": 0 },
+                "changed": false
+            })),
+            false,
+        );
+    }
+
+    let mut legend: std::collections::HashMap<char, Option<Color>> =
+        std::collections::HashMap::with_capacity(legend_obj.len());
+    for (k, v) in legend_obj {
+        let mut chars = k.chars();
+        let Some(ch) = chars.next() else {
+            return (
+                ToolCallResult::error("legend keys must be 1-character strings (got empty key)"),
+                false,
+            );
+        };
+        if chars.next().is_some() {
+            return (
+                ToolCallResult::error(format!(
+                    "legend key '{k}' must be exactly 1 character"
+                )),
+                false,
+            );
+        }
+        let is_transparent = v.is_null()
+            || v.as_str()
+                .map(|s| {
+                    let t = s.trim();
+                    t.is_empty() || t.eq_ignore_ascii_case("transparent")
+                })
+                .unwrap_or(false);
+        if is_transparent {
+            legend.insert(ch, None);
+        } else {
+            match parse_color(v) {
+                Ok(c) => {
+                    legend.insert(ch, Some(c));
+                }
+                Err(e) => {
+                    return (
+                        ToolCallResult::error(format!("legend['{k}']: {e}")),
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    let mut grid_rows: Vec<Vec<Option<Color>>> = Vec::with_capacity(rows_arr.len());
+    let mut max_w = 0usize;
+    for (ry, row_val) in rows_arr.iter().enumerate() {
+        let Some(row_str) = row_val.as_str() else {
+            return (
+                ToolCallResult::error(format!("rows[{ry}] must be a string")),
+                false,
+            );
+        };
+        let mut parsed_row = Vec::with_capacity(row_str.chars().count());
+        for (rx, ch) in row_str.chars().enumerate() {
+            let Some(&entry) = legend.get(&ch) else {
+                return (
+                    ToolCallResult::error(format!(
+                        "unknown character '{ch}' at row {ry}, col {rx}; add '{ch}' to legend"
+                    )),
+                    false,
+                );
+            };
+            parsed_row.push(entry);
+        }
+        max_w = max_w.max(parsed_row.len());
+        grid_rows.push(parsed_row);
+    }
+
+    let height = grid_rows.len();
+    let clear_transparent = args
+        .get("clear_transparent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let proj = store.current_mut();
+    let layer_id = match resolve_layer_id(proj, args) {
+        Ok(id) => id,
+        Err(e) => return (ToolCallResult::error(e), false),
+    };
+    let (origin_x, origin_y) = if let Some(reg) = args.get("region").filter(|v| !v.is_null()) {
+        let Some(col) = reg.get("col").and_then(|v| v.as_u64()) else {
+            return (ToolCallResult::error("region.col required"), false);
+        };
+        let Some(row) = reg.get("row").and_then(|v| v.as_u64()) else {
+            return (ToolCallResult::error("region.row required"), false);
+        };
+        let tw = proj.tile_size.w.max(1) as i32;
+        let th = proj.tile_size.h.max(1) as i32;
+        ((col as i32).saturating_mul(tw), (row as i32).saturating_mul(th))
+    } else {
+        (
+            args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+            args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+        )
+    };
+
+    if max_w == 0 {
+        return (
+            ToolCallResult::json(&json!({
+                "pixels_written": 0,
+                "width": 0,
+                "height": height,
+                "origin": { "x": origin_x, "y": origin_y },
+                "changed": false
+            })),
+            false,
+        );
+    }
+
+    let bbox = Rect2i::new(origin_x, origin_y, max_w as i32, height as i32);
+    let mut pixels_written = 0usize;
+    match edit_layer_region_undoable(proj, layer_id, bbox, "MCP Draw ASCII Grid", |buf| {
+        let (bw, bh) = (buf.width() as i32, buf.height() as i32);
+        for (ry, row) in grid_rows.iter().enumerate() {
+            let py = origin_y + ry as i32;
+            if py < 0 || py >= bh {
+                continue;
+            }
+            for (rx, entry) in row.iter().enumerate() {
+                let px = origin_x + rx as i32;
+                if px < 0 || px >= bw {
+                    continue;
+                }
+                match entry {
+                    Some(color) => {
+                        buf.set_pixel(px as usize, py as usize, *color);
+                        pixels_written += 1;
+                    }
+                    None if clear_transparent => {
+                        buf.set_pixel(px as usize, py as usize, Color::TRANSPARENT);
+                        pixels_written += 1;
+                    }
+                    None => {}
+                }
+            }
+        }
+    }) {
+        Ok(changed) => (
+            ToolCallResult::json(&json!({
+                "pixels_written": pixels_written,
+                "width": max_w,
+                "height": height,
+                "origin": { "x": origin_x, "y": origin_y },
+                "changed": changed
+            })),
+            changed,
+        ),
+        Err(e) => (ToolCallResult::error(e), false),
+    }
+}
+
 fn handle_draw_clear_rect(store: &mut ProjectStore, args: &Value) -> (ToolCallResult, bool) {
     let proj = store.current_mut();
     let layer_id = match resolve_layer_id(proj, args) {
@@ -1007,7 +1221,17 @@ fn handle_draw_clear_rect(store: &mut ProjectStore, args: &Value) -> (ToolCallRe
         Err(e) => return (ToolCallResult::error(e), false),
     };
     let (cw, ch) = proj.layers.canvas_size();
-    let region = if args.get("width").is_some() && args.get("height").is_some() {
+    let region = if let Some(reg) = args.get("region").filter(|v| !v.is_null()) {
+        let Some(col) = reg.get("col").and_then(|v| v.as_u64()) else {
+            return (ToolCallResult::error("region.col required"), false);
+        };
+        let Some(row) = reg.get("row").and_then(|v| v.as_u64()) else {
+            return (ToolCallResult::error("region.row required"), false);
+        };
+        let tw = proj.tile_size.w.max(1) as i32;
+        let th = proj.tile_size.h.max(1) as i32;
+        Rect2i::new((col as i32).saturating_mul(tw), (row as i32).saturating_mul(th), tw, th)
+    } else if args.get("width").is_some() && args.get("height").is_some() {
         let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         let w = args.get("width").and_then(|v| v.as_i64()).unwrap_or(0) as i32;

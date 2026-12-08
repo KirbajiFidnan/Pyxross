@@ -4943,10 +4943,12 @@ impl App {
     }
 
     /// Apply layer-panel gestures as exactly one undoable command per gesture
-    /// (D59). Structural changes and active-layer switches clear the selection
-    /// (it is scoped to the active layer, D36).
+    /// (D59). Destructive changes (`Remove`, `MergeDown`) clear the selection;
+    /// active-layer switches and non-destructive structural changes preserve
+    /// the selection mask and recapture its pixel snapshot on the active layer.
     fn apply_layer_events(&mut self, events: Vec<LayerPanelEvent>) {
         let mut clear_selection = false;
+        let mut refresh_selection = false;
         let session = self.projects.current_mut();
         let undo_len = session.undo.undo_len();
         {
@@ -4955,13 +4957,13 @@ impl App {
                 match event {
                     LayerPanelEvent::Select(id) => {
                         if session.layers.set_active(id) && session.transform.is_none() {
-                            clear_selection = true;
+                            refresh_selection = true;
                         }
                     }
                     LayerPanelEvent::Add => {
                         let name = format!("Layer {}", session.layers.len() + 1);
                         controller.add_layer(&mut session.layers, &name);
-                        clear_selection = true;
+                        refresh_selection = true;
                     }
                     LayerPanelEvent::Remove(id) => {
                         if controller.remove_layer(&mut session.layers, id) {
@@ -5002,12 +5004,12 @@ impl App {
                             .create_group_around(&mut session.layers, &[active], "Group")
                             .is_some()
                         {
-                            clear_selection = true;
+                            refresh_selection = true;
                         }
                     }
                     LayerPanelEvent::Ungroup(id) => {
                         if controller.ungroup(&mut session.layers, id) {
-                            clear_selection = true;
+                            refresh_selection = true;
                         }
                     }
                     LayerPanelEvent::ReorderDropped { dragged, target } => {
@@ -5077,7 +5079,7 @@ impl App {
                                 index,
                             )
                         {
-                            clear_selection = true;
+                            refresh_selection = true;
                         }
                     }
                     // Host-cell state the panels toggle; not model-backed.
@@ -5170,6 +5172,14 @@ impl App {
         }
         if clear_selection {
             self.clear_selection();
+        } else if refresh_selection {
+            let session = self.projects.current_mut();
+            if session.transform.is_none() {
+                if let Some(sel) = session.selection.as_ref() {
+                    let buf = &session.layers.active_layer().buffer;
+                    session.selection = sel.recaptured(buf);
+                }
+            }
         }
     }
 
@@ -8036,24 +8046,6 @@ impl App {
                 }
             }
         }
-        // Clicking outside the canvas in the empty workplace area dismisses
-        // any active selection (when no drag/transform is in flight).
-        if self.projects.current().selection.is_some()
-            && self.projects.current().gesture.is_idle()
-            && interactions.clicked.is_none()
-            && interactions.double_clicked.is_none()
-            && !self.ctx.input(|i| i.modifiers.shift || i.modifiers.alt)
-        {
-            if let Some(pt) = self.workspace_empty_click() {
-                let canvas_w = self.projects.current().layers.width() as i32;
-                let canvas_h = self.projects.current().layers.height() as i32;
-                if pt.0 < 0 || pt.1 < 0 || pt.0 >= canvas_w || pt.1 >= canvas_h {
-                    self.deselect();
-                    return;
-                }
-            }
-        }
-
         // Selection tools own the right button: it means "subtract from the
         // selection", not the temporary eyedropper. Route them before the
         // eyedropper so the right-button gesture reaches the selection handler.
@@ -9095,6 +9087,20 @@ impl App {
         selection.map(PixelClip::from_selection)
     }
 
+    /// Selection clip for the canvas brush preview. Brush Selector paints the
+    /// selection mask itself, so its brush preview stays visible outside the
+    /// current selection mask.
+    fn preview_selection_clip(&self) -> Option<PixelClip> {
+        let session = self.projects.current();
+        let is_brush_selector = session.tool_state.tool() == Tool::Fieldier
+            && session.tool_state.child() == FieldierChild::BrushSelector;
+        if is_brush_selector {
+            None
+        } else {
+            Self::selection_pixel_clip(session.selection.as_ref())
+        }
+    }
+
     fn begin_stroke(&mut self, pt: (i32, i32)) {
         let canvas_rect = self.canvas_rect();
         let session = self.projects.current_mut();
@@ -10113,10 +10119,10 @@ impl App {
             }
             return;
         }
-        // Arrow keys on a committed selection lift it into a selection
-        // transform and nudge it by an integer pixel step, matching live
-        // transform arrow movement.
-        if let Some(rect) = self.projects.current().selection.as_ref().map(Selection::rect) {
+        // Arrow keys on a committed selection move ONLY the selection mask by
+        // an integer pixel step without lifting a transform or modifying layer
+        // pixels. Lifting a selection into a transform happens via Ctrl+Left-Click.
+        if self.projects.current().selection.is_some() {
             let (move_up, move_down, move_left, move_right, step_large) = self.ctx.input(|i| {
                 (
                     i.key_pressed(egui::Key::ArrowUp),
@@ -10126,38 +10132,34 @@ impl App {
                     i.modifiers.shift || i.modifiers.alt,
                 )
             });
-            let mut mdx = 0.0f32;
-            let mut mdy = 0.0f32;
+            let mut mdx = 0i32;
+            let mut mdy = 0i32;
             if move_right {
-                mdx += 1.0;
+                mdx += 1;
             }
             if move_left {
-                mdx -= 1.0;
+                mdx -= 1;
             }
             if move_down {
-                mdy += 1.0;
+                mdy += 1;
             }
             if move_up {
-                mdy -= 1.0;
+                mdy -= 1;
             }
-            if mdx != 0.0 || mdy != 0.0 {
-                self.lift_transform(rect);
-                if let Some(t) = self
-                    .projects
-                    .current_mut()
-                    .transform
-                    .as_mut()
-                    .and_then(TransformSession::selection_mut)
-                {
-                    let step = if step_large {
-                        TRANSFORM_KEY_MOVE_LARGE_STEP
-                    } else {
-                        1.0
-                    };
-                    let (dx, dy) = (mdx * step, mdy * step);
-                    t.object.pos = (t.object.pos.0 + dx, t.object.pos.1 + dy);
-                    let pivot = t.object.pivot();
-                    t.object.set_pivot((pivot.0 + dx, pivot.1 + dy));
+            if mdx != 0 || mdy != 0 {
+                let step = if step_large {
+                    TRANSFORM_KEY_MOVE_LARGE_STEP as i32
+                } else {
+                    1
+                };
+                let (dx, dy) = (mdx * step, mdy * step);
+                let session = self.projects.current_mut();
+                if let Some(sel) = session.selection.as_ref() {
+                    if let Some(moved) =
+                        sel.translated_to(dx, dy, &session.layers.active_layer().buffer)
+                    {
+                        session.selection = Some(moved);
+                    }
                 }
                 return;
             }
@@ -10235,7 +10237,8 @@ impl App {
                 self.keymap.pressed(crate::input::Action::SelectWand, i),
                 self.keymap.pressed(crate::input::Action::SelectLasso, i),
                 self.keymap
-                    .pressed(crate::input::Action::SelectBrushSelector, i),
+                    .pressed(crate::input::Action::SelectBrushSelector, i)
+                    && !tile_tool_active,
                 self.keymap.pressed(crate::input::Action::SelectFill, i),
                 self.keymap.pressed(crate::input::Action::SelectTileTool, i),
                 // `A` also moves the floating transform LEFT, but that raw read
@@ -10577,7 +10580,7 @@ impl App {
                 BrushPattern::NORMAL
             },
             line: None,
-            selection_clip: Self::selection_pixel_clip(session.selection.as_ref()),
+            selection_clip: self.preview_selection_clip(),
             selection_drag_active: false,
             transform_drag_active: false,
             marquee_probe: None,
@@ -12943,8 +12946,7 @@ impl App {
         if let Some(texture_id) = texture_id {
             let camera = self.projects.current().camera;
             let tool = self.projects.current().tool_state.tool();
-            let selection_clip =
-                Self::selection_pixel_clip(self.projects.current().selection.as_ref());
+            let selection_clip = self.preview_selection_clip();
             // A Fieldier box gesture is live while it is dragging a marquee, an
             // area move or a grid-cell region; the canvas then clamps its drag
             // so the gesture keeps extending after the pointer leaves the window.
@@ -21157,14 +21159,95 @@ mod tests {
     }
 
     #[test]
-    fn select_other_layer_clears_selection() {
+    fn select_other_layer_preserves_and_recaptures_selection() {
         let mut app = App::default();
+        let first = app.projects.current().layers.active_layer_id();
+        app.projects
+            .current_mut()
+            .layers
+            .active_layer_mut()
+            .buffer
+            .set_pixel(2, 2, RED);
         let other = app.projects.current_mut().layers.add_layer("Layer 2");
+        app.projects.current_mut().layers.set_active(other);
+        app.projects
+            .current_mut()
+            .layers
+            .active_layer_mut()
+            .buffer
+            .set_pixel(2, 2, BLUE);
+        app.projects.current_mut().layers.set_active(first);
+
         marquee(&mut app, (2, 2), (5, 5));
-        assert!(app.projects.current_mut().selection.is_some());
+        let orig_rect = app.projects.current().selection.as_ref().unwrap().rect();
+        assert_eq!(
+            app.projects.current().selection.as_ref().unwrap().snapshot()[0..4],
+            [RED.r, RED.g, RED.b, RED.a]
+        );
+
         app.apply_layer_events(vec![LayerPanelEvent::Select(other)]);
-        assert!(app.projects.current_mut().selection.is_none());
-        assert_eq!(app.projects.current_mut().layers.active_layer_id(), other);
+        assert_eq!(app.projects.current().layers.active_layer_id(), other);
+        let sel = app
+            .projects
+            .current()
+            .selection
+            .as_ref()
+            .expect("selection must be preserved on layer switch");
+        assert_eq!(sel.rect(), orig_rect);
+        assert_eq!(
+            sel.snapshot()[0..4],
+            [BLUE.r, BLUE.g, BLUE.b, BLUE.a],
+            "selection snapshot must recapture pixels from the newly active layer"
+        );
+
+        // Non-destructive layer panel events also preserve the selection.
+        app.apply_layer_events(vec![LayerPanelEvent::Add]);
+        assert_eq!(
+            app.projects.current().selection.as_ref().map(Selection::rect),
+            Some(orig_rect),
+            "adding a layer must preserve selection"
+        );
+    }
+
+    #[test]
+    fn clicking_outside_canvas_does_not_clear_selection() {
+        let mut app = App::default();
+        marquee(&mut app, (2, 2), (5, 5));
+        let orig_rect = app.projects.current().selection.as_ref().unwrap().rect();
+
+        // Simulate a primary click outside canvas bounds in the workspace letterbox.
+        let ctx = app.ctx.clone();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1024.0, 768.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(egui::pos2(400.0, 400.0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(400.0, 400.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: egui::pos2(400.0, 400.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |_ui| {});
+        out.textures_delta.clear();
+        app.handle_interactions(CanvasInteractions::default());
+
+        assert_eq!(
+            app.projects.current().selection.as_ref().map(Selection::rect),
+            Some(orig_rect),
+            "clicking outside the canvas must not clear the active selection"
+        );
     }
 
     #[test]
@@ -35509,25 +35592,151 @@ mod tests {
     }
 
     #[test]
-    fn selection_arrow_key_lifts_and_nudges_committed_selection_by_one_pixel() {
+    fn selection_arrow_key_moves_mask_only_without_lifting_transform() {
         let mut app = App::default();
+        app.projects
+            .current_mut()
+            .layers
+            .active_layer_mut()
+            .buffer
+            .set_pixel(4, 4, RED);
         marquee(&mut app, (4, 4), (7, 7));
+        let undo_before = app.projects.current().undo.undo_len();
         assert!(app.projects.current().selection.is_some());
         assert!(app.projects.current().transform.is_none());
 
         send_key(&mut app, egui::Key::ArrowRight, egui::Modifiers::NONE);
         assert!(
-            app.projects.current().selection.is_none(),
-            "committed selection should lift into a transform"
+            app.projects.current().transform.is_none(),
+            "arrow key on committed selection must not lift a transform"
         );
-        let t = app
+        let sel = app
             .projects
             .current()
-            .transform
+            .selection
             .as_ref()
-            .and_then(TransformSession::selection)
-            .expect("selection transform should be active");
-        assert_eq!(t.object.pos, (5.0, 4.0));
+            .expect("selection mask should remain active");
+        assert_eq!(sel.rect(), Rect2i::new(5, 4, 4, 4));
+        assert_eq!(
+            app.projects
+                .current()
+                .layers
+                .active_layer()
+                .buffer
+                .get_pixel(4, 4),
+            Some(RED),
+            "underlying layer pixels must not be cut or moved"
+        );
+        assert_eq!(
+            app.projects
+                .current()
+                .layers
+                .active_layer()
+                .buffer
+                .get_pixel(5, 4),
+            Some(Color::TRANSPARENT)
+        );
+        assert_eq!(
+            app.projects.current().undo.undo_len(),
+            undo_before,
+            "moving selection mask must not push an undo step"
+        );
+
+        // Shift+ArrowDown moves the mask by TRANSFORM_KEY_MOVE_LARGE_STEP.
+        let ctx = app.ctx.clone();
+        let raw_shift = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            events: vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                egui::Event::Key {
+                    key: egui::Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_shift, |_ui| app.handle_shortcuts());
+        out.textures_delta.clear();
+        assert!(app.projects.current().transform.is_none());
+        let expected_y = 4 + TRANSFORM_KEY_MOVE_LARGE_STEP as i32;
+        assert_eq!(
+            app.projects.current().selection.as_ref().unwrap().rect(),
+            Rect2i::new(5, expected_y, 4, 4)
+        );
+    }
+
+    #[test]
+    fn brush_selector_shortcut_defaults_to_z_and_respects_tile_tool() {
+        let mut app = App::default();
+        assert_eq!(
+            app.keymap
+                .display_label(crate::input::Action::SelectBrushSelector),
+            "Z"
+        );
+        assert_ne!(
+            app.keymap
+                .binding(crate::input::Action::SelectBrushSelector),
+            app.keymap.binding(crate::input::Action::Undo),
+            "plain Z must not conflict with Ctrl+Z Undo"
+        );
+
+        send_key(&mut app, egui::Key::Z, egui::Modifiers::NONE);
+        assert_eq!(app.projects.current().tool_state.tool(), Tool::Fieldier);
+        assert_eq!(
+            app.projects.current().tool_state.child(),
+            FieldierChild::BrushSelector
+        );
+
+        // While Tile tool is active, plain Z is reserved for Tile vertical flip.
+        app.projects
+            .current_mut()
+            .tool_state
+            .select_tool(Tool::Tile);
+        send_key(&mut app, egui::Key::Z, egui::Modifiers::NONE);
+        assert_eq!(
+            app.projects.current().tool_state.tool(),
+            Tool::Tile,
+            "plain Z must not switch away from Tile tool"
+        );
+    }
+
+    #[test]
+    fn brush_selector_preview_is_not_clipped_to_selection() {
+        let mut app = App::default();
+        marquee(&mut app, (2, 2), (5, 5));
+
+        app.projects
+            .current_mut()
+            .tool_state
+            .select_tool(Tool::Pencil);
+        assert!(
+            app.preview_selection_clip().is_some(),
+            "Pencil preview should clip to the active selection"
+        );
+        assert!(app.frame_edit_canvas_view().selection_clip.is_some());
+
+        app.projects
+            .current_mut()
+            .tool_state
+            .select_tool(Tool::Fieldier);
+        app.projects
+            .current_mut()
+            .tool_state
+            .select_child(FieldierChild::BrushSelector);
+        assert!(
+            app.preview_selection_clip().is_none(),
+            "BrushSelector preview must stay visible outside the active selection mask"
+        );
+        assert!(
+            app.frame_edit_canvas_view().selection_clip.is_none(),
+            "Frame Edit BrushSelector preview must also remain unclipped"
+        );
     }
 
     #[test]

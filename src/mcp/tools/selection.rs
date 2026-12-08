@@ -433,6 +433,9 @@ pub fn handle(
                 &mut proj.layers.active_layer_mut().buffer,
             );
             if let Some(c) = cmd {
+                let (bbox, mask) = sel.mirrored_shape(horizontal);
+                proj.selection =
+                    Selection::capture_mask(&proj.layers.active_layer().buffer, bbox, mask);
                 proj.undo.push(Box::new(c));
                 proj.mark_dirty();
                 Some((ToolCallResult::json(&json!({ "flipped": true, "horizontal": horizontal })), true))

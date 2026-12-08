@@ -1,26 +1,32 @@
-# Pyxross Workshop v0.9.5 Release Notes
+# Pyxross Workshop v0.9.6 Release Notes
 
 ## Downloads
 
-Prebuilt portable binaries for **v0.9.5**:
+Prebuilt portable binaries for **v0.9.6**:
 
-- **Linux AppImage (x86_64, GLIBC 2.35+):** `pyxross-0.9.5-linux-x86_64.AppImage`
-- **Linux Portable Archive (x86_64, GLIBC 2.35+):** `pyxross-0.9.5-linux-x86_64.tar.gz`
-- **Windows Portable ZIP (x86_64, Windows 10/11):** `pyxross-0.9.5-windows-x86_64-portable.zip`
+- **Linux AppImage (x86_64, GLIBC 2.35+):** `pyxross-0.9.6-linux-x86_64.AppImage`
+- **Linux Portable Archive (x86_64, GLIBC 2.35+):** `pyxross-0.9.6-linux-x86_64.tar.gz`
+- **Windows Portable ZIP (x86_64, Windows 10/11):** `pyxross-0.9.6-windows-x86_64-portable.zip`
 
-## What's New in 0.9.5
+## What's New in 0.9.6
 
-- **Embedded MCP (Model Context Protocol) Server:** Pyxross Workshop now ships with a built-in, zero-extra-dependency MCP server so external AI clients and automation tools can inspect and edit projects directly inside the live editor or headlessly:
-  - **Live GUI Streamable HTTP (`127.0.0.1:17842/mcp`):** Dispatches commands straight onto the active `winit` event loop with instant wakeup; every canvas mutation renders live in real time and records a full undo step on `UndoStack` (`Ctrl+Z`).
-  - **CLI Stdio & Headless Mode (`pyxross --mcp` / `--headless`):** Connects stdio-based MCP clients transparently to a running GUI window, or runs completely windowless batch workflows against Pyxross's pure-Rust core.
-  - **Editor Options Controls:** Enable or disable the embedded MCP server under **Edit → Editor Options** (persisted automatically in `editor_options.json` across restarts), configure the localhost port, monitor served calls, and copy a ready-to-paste MCP JSON snippet in one click.
-  - **Full Tool Coverage (45+ Tools & 3 Resources):** Project tabs & canvas resize, PNG canvas/frame visual snapshots (`canvas_snapshot`, `anim_render_frame`), batch pixel/blit/brush/shape/fill/text/color-replace drawing, layers & groups, selection & pixel-art transforms (**RotSprite / CleanEdge / Rotxel / PyxRot**), tile palette & live tilemap write-back, animation sequences & playback, palettes, PNG/GIF/Spritesheet/Pyxel/Aseprite import/export, and `img2pixel_convert` with `.json` preset support (`preset_path`).
-- **MCP Documentation:** Added `docs/MCP.md` with client configuration examples and tool reference.
+- **Selection & Transform UX Overhaul:**
+  - **Persistent Selection Across Layers & Panels:** Switching layers or clicking panels/outside-workspace areas preserves the active selection mask (automatically recapturing its snapshot for the newly active layer), making cross-layer mask workflows seamless.
+  - **Mask-Only Arrow Key Nudge:** When no transform is active, arrow keys move only the selection mask without cutting pixels into a transform; transform mode is triggered explicitly via **Ctrl + Left-Click**.
+  - **Ergonomic Brush Selection Shortcut (`Z`):** Moved the default Brush Selection Tool shortcut from `B` to `Z` (within easy reach under the WASD cluster, while preserving `Z` vertical-flip inside the Tile Tool).
+- **Smarter MCP Server for Region-Based Pixel Art (5 New Tools):**
+  - **Region = Frame Guidance & Clean Defaults:** Expanded MCP `instructions` and schemas to document the `tile_width × tile_height` region grid model; `project_new` no longer creates a 4-frame empty `"Animation 1"` by default, and `import_png` / `img2pixel_convert` default `tile_size` to the image dimensions (with optional `tile_width`/`tile_height`, `cols`/`rows`, and `create_animation`).
+  - **`project_set_tile_size`:** Dynamically change a project's region/frame size without recreating the project, complete with `region_grid` metadata and alignment warnings.
+  - **`draw_ascii_grid`:** Draw complete sprites or tiles in one undoable call using a palette legend and 2D character grid (with `region: {col, row}` support).
+  - **`canvas_inspect_ascii` & `canvas_analyze`:** Inspect regions with pixel-exact ASCII maps + hex color legends, color histograms, tight bounding boxes, and an `occupied_regions` map.
+  - **`palette_extract_from_canvas`:** Extract dominant colors from any layer, rectangle, or region and optionally load them into the active palette.
+  - **Region Addressing Everywhere:** Added `region: {col, row}` support to `canvas_snapshot`, `canvas_read_pixels`, `draw_clear_rect`, and `anim_add_frames` (plus `region_index` and alignment/bounds warnings).
 
 ## Performance & Fixes
 
-- **Zero Async-Runtime Bloat:** Implemented the Streamable HTTP and stdio JSON-RPC 2.0 layers directly on `std::net` and existing crates (`serde_json`, `png`), keeping release binary size, startup latency, and cross-platform portability (Linux + Windows) unchanged.
-- **Empty-Workspace Safety:** `img2pixel_convert` handles an empty workspace (zero open project tabs) cleanly without requiring a pre-existing active tab.
+- **Disjoint Multi-Selection Flip Fix:** Flipping two or more separate selected regions now mirrors only selected pixels and leaves unselected pixels between them completely untouched (also synced selection masks after MCP `selection_flip`).
+- **Brush Selection Preview Outside Mask:** The Brush Selection Tool cursor preview now remains visible outside the current selection mask on both the main canvas and Frame Edit canvas.
+- **MCP Import Animation Sync:** `import_pyxel` and `import_aseprite` now synchronize the animation playback controller immediately on import.
 
 ## Package Contents
 

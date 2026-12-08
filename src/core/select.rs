@@ -694,12 +694,15 @@ pub fn delete_selected_command(
     Some(recorder.finish(buf))
 }
 
-/// Mirrors the selection's bounding box in place as ONE undoable step.
+/// Mirrors the selected pixels inside the selection's bounding box in place as
+/// ONE undoable step.
 ///
-/// `horizontal` mirrors left↔right, otherwise top↔bottom.  The whole box is
-/// mirrored, so for a rectangular selection this is exactly "flip the selected
-/// pixels"; pair it with [`Selection::mirrored_shape`] to keep the same pixels
-/// selected.  Returns `None` when the box is empty or already symmetric.
+/// `horizontal` mirrors left↔right, otherwise top↔bottom.  Only selected cells
+/// participate in the mirror: unselected pixels inside the bounding box (such as
+/// holes or gaps between disjoint selections) are left untouched, while
+/// selected cells whose mirror partner is unselected become transparent.  Pair
+/// it with [`Selection::mirrored_shape`] to keep the same pixels selected.
+/// Returns `None` when the box is empty or the flip produces no pixel change.
 pub fn flip_selected_command(
     selection: &Selection,
     horizontal: bool,
@@ -721,9 +724,19 @@ pub fn flip_selected_command(
             } else {
                 (x, h - 1 - y)
             };
-            let from = (ty * w + tx) * 4;
+            let cx = bbox.x + x as i32;
+            let cy = bbox.y + y as i32;
+            let mx = bbox.x + tx as i32;
+            let my = bbox.y + ty as i32;
+            let src_sel = selection.contains(cx, cy);
+            let partner_sel = selection.contains(mx, my);
             let to = (y * w + x) * 4;
-            mirrored[to..to + 4].copy_from_slice(&source[from..from + 4]);
+            if partner_sel {
+                let from = (ty * w + tx) * 4;
+                mirrored[to..to + 4].copy_from_slice(&source[from..from + 4]);
+            } else if src_sel {
+                mirrored[to..to + 4].copy_from_slice(&[0, 0, 0, 0]);
+            }
         }
     }
     buf.blit_region(bbox, &mirrored);
@@ -1966,6 +1979,132 @@ mod tests {
             layers.active_layer().buffer.get_pixel(3, 0),
             Some(Color::rgb(1, 0, 0))
         );
+    }
+
+    #[test]
+    fn flip_disjoint_selection_leaves_middle_unselected_pixels_untouched() {
+        let mut layers = LayerStack::new(5, 5);
+        let lid = layers.active_layer_id();
+        let red = Color::rgb(255, 0, 0);
+        let blue = Color::rgb(0, 0, 255);
+        let green = Color::rgb(0, 255, 0);
+        let yellow = Color::rgb(255, 255, 0);
+        let mid_a = Color::rgb(10, 20, 30);
+        let mid_b = Color::rgb(40, 50, 60);
+        let mid_c = Color::rgb(70, 80, 90);
+        {
+            let buf = &mut layers.active_layer_mut().buffer;
+            buf.set_pixel(0, 0, red);
+            buf.set_pixel(4, 0, blue);
+            buf.set_pixel(0, 4, green);
+            buf.set_pixel(4, 4, yellow);
+            // Unselected pixels inside the bounding box between the islands.
+            buf.set_pixel(1, 0, mid_a);
+            buf.set_pixel(2, 2, mid_b);
+            buf.set_pixel(0, 2, mid_c);
+        }
+        let original = layers.active_layer().buffer.as_bytes().to_vec();
+        let mut mask = vec![false; 25];
+        mask[0] = true; // (0, 0)
+        mask[4] = true; // (4, 0)
+        mask[20] = true; // (0, 4)
+        mask[24] = true; // (4, 4)
+        let sel = Selection::capture_mask(
+            &layers.active_layer().buffer,
+            Rect2i::new(0, 0, 5, 5),
+            mask,
+        )
+        .unwrap();
+
+        // Horizontal flip
+        let mut stack = UndoStack::new();
+        let cmd =
+            flip_selected_command(&sel, true, lid, &mut layers.active_layer_mut().buffer).unwrap();
+        stack.push(Box::new(cmd));
+        {
+            let buf = &layers.active_layer().buffer;
+            assert_eq!(buf.get_pixel(0, 0), Some(blue));
+            assert_eq!(buf.get_pixel(4, 0), Some(red));
+            assert_eq!(buf.get_pixel(0, 4), Some(yellow));
+            assert_eq!(buf.get_pixel(4, 4), Some(green));
+            // Unselected middle pixels must remain untouched.
+            assert_eq!(buf.get_pixel(1, 0), Some(mid_a));
+            assert_eq!(buf.get_pixel(2, 2), Some(mid_b));
+            assert_eq!(buf.get_pixel(0, 2), Some(mid_c));
+        }
+        assert!(stack.undo(&mut ctx(&mut layers)));
+        assert_eq!(layers.active_layer().buffer.as_bytes(), &original[..]);
+        assert!(stack.redo(&mut ctx(&mut layers)));
+        assert_eq!(layers.active_layer().buffer.get_pixel(0, 0), Some(blue));
+        assert_eq!(layers.active_layer().buffer.get_pixel(1, 0), Some(mid_a));
+
+        // Reset to original and verify vertical flip as well.
+        assert!(stack.undo(&mut ctx(&mut layers)));
+        let cmd_v =
+            flip_selected_command(&sel, false, lid, &mut layers.active_layer_mut().buffer).unwrap();
+        stack.push(Box::new(cmd_v));
+        {
+            let buf = &layers.active_layer().buffer;
+            assert_eq!(buf.get_pixel(0, 0), Some(green));
+            assert_eq!(buf.get_pixel(0, 4), Some(red));
+            assert_eq!(buf.get_pixel(4, 0), Some(yellow));
+            assert_eq!(buf.get_pixel(4, 4), Some(blue));
+            assert_eq!(buf.get_pixel(1, 0), Some(mid_a));
+            assert_eq!(buf.get_pixel(2, 2), Some(mid_b));
+            assert_eq!(buf.get_pixel(0, 2), Some(mid_c));
+        }
+        assert!(stack.undo(&mut ctx(&mut layers)));
+        assert_eq!(layers.active_layer().buffer.as_bytes(), &original[..]);
+    }
+
+    #[test]
+    fn flip_asymmetric_disjoint_selection_clears_vacated_and_preserves_unselected() {
+        let mut layers = LayerStack::new(4, 2);
+        let lid = layers.active_layer_id();
+        let red = Color::rgb(255, 0, 0);
+        let green = Color::rgb(0, 255, 0);
+        let blue = Color::rgb(0, 0, 255);
+        let yellow = Color::rgb(255, 255, 0);
+        let cyan = Color::rgb(0, 255, 255);
+        let magenta = Color::rgb(255, 0, 255);
+        {
+            let buf = &mut layers.active_layer_mut().buffer;
+            buf.set_pixel(0, 0, red);
+            buf.set_pixel(1, 0, green);
+            buf.set_pixel(2, 0, blue);
+            buf.set_pixel(3, 0, yellow);
+            buf.set_pixel(0, 1, magenta);
+            buf.set_pixel(3, 1, cyan);
+        }
+        let original = layers.active_layer().buffer.as_bytes().to_vec();
+        // Asymmetric mask: (0, 0) and (3, 1) are selected; their mirror partners
+        // (3, 0) and (0, 1) are NOT selected.
+        let mut mask = vec![false; 8];
+        mask[0] = true; // (0, 0)
+        mask[7] = true; // (3, 1)
+        let sel = Selection::capture_mask(
+            &layers.active_layer().buffer,
+            Rect2i::new(0, 0, 4, 2),
+            mask,
+        )
+        .unwrap();
+
+        let mut cmd =
+            flip_selected_command(&sel, true, lid, &mut layers.active_layer_mut().buffer).unwrap();
+        {
+            let buf = &layers.active_layer().buffer;
+            // Vacated selected cells become transparent.
+            assert_eq!(buf.get_pixel(0, 0), Some(Color::TRANSPARENT));
+            assert_eq!(buf.get_pixel(3, 1), Some(Color::TRANSPARENT));
+            // Mirrored destinations receive the flipped selected pixels.
+            assert_eq!(buf.get_pixel(3, 0), Some(red));
+            assert_eq!(buf.get_pixel(0, 1), Some(cyan));
+            // Unselected pixels whose mirror partners are also unselected stay untouched.
+            assert_eq!(buf.get_pixel(1, 0), Some(green));
+            assert_eq!(buf.get_pixel(2, 0), Some(blue));
+        }
+        assert!(cmd.undo(&mut ctx(&mut layers)));
+        assert_eq!(layers.active_layer().buffer.as_bytes(), &original[..]);
     }
 
     #[test]

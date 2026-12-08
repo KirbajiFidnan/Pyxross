@@ -7,19 +7,25 @@ use serde_json::{json, Value};
 use crate::core::aseprite::{build_aseprite_import, export_aseprite_bytes, parse_aseprite_bytes, AsepriteLayoutMode};
 use crate::core::img2pixel::{process_image_to_pixel, Img2PixelParams};
 use crate::core::math::Rect2i;
+use crate::core::model::frame::Frame;
+use crate::core::model::region::Region;
+use crate::core::model::AnimationSet;
 use crate::core::palette::Palette;
 use crate::core::png_codec::encode_png;
 use crate::core::pyxel::{export_pyxel_bytes, import_pyxel_bytes};
+use crate::core::tilemap::TileSize;
 use crate::io::{self, GifFrameInput};
 use crate::mcp::protocol::{ToolCallResult, ToolDef};
-use crate::mcp::tools::{parse_optional_rect, project_summary_json, resolve_layer_id};
+use crate::mcp::tools::{
+    parse_optional_rect, project_summary_json, resolve_layer_id, sync_animation_controller,
+};
 use crate::ui::project::ProjectStore;
 
 pub fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "import_png",
-            description: "Import a PNG image from disk into a new project tab (or onto the active layer at x, y if `into_active_layer=true`).",
+            description: "Import a PNG image from disk into a new project tab (or onto the active layer at x, y if `into_active_layer=true`). For a new project, defaults tile_size to the full image size (1x1 region) unless tile_width/tile_height or cols/rows are specified. Optionally auto-creates a region-aligned animation.",
             input_schema: json!({
                 "type": "object",
                 "required": ["path"],
@@ -27,7 +33,15 @@ pub fn defs() -> Vec<ToolDef> {
                     "path": { "type": "string" },
                     "into_active_layer": { "type": "boolean", "description": "If true, paste onto active layer at (x, y) instead of opening a new project (default: false)." },
                     "x": { "type": "integer" },
-                    "y": { "type": "integer" }
+                    "y": { "type": "integer" },
+                    "tile_width": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Region/frame width in pixels (new project mode)." },
+                    "tile_height": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Region/frame height in pixels (new project mode)." },
+                    "cols": { "type": "integer", "minimum": 1, "maximum": 1024, "description": "Region grid columns to divide image width by if tile_width is omitted." },
+                    "rows": { "type": "integer", "minimum": 1, "maximum": 1024, "description": "Region grid rows to divide image height by if tile_height is omitted." },
+                    "create_animation": { "type": "boolean", "description": "If true, create a region-aligned animation across grid cells (default: false)." },
+                    "animation_name": { "type": "string", "description": "Name for the created animation (default: 'Animation 1')." },
+                    "delay_ms": { "type": "integer", "minimum": 10, "description": "Per-frame delay in ms when create_animation=true (default: 100)." },
+                    "skip_empty_regions": { "type": "boolean", "description": "Skip fully transparent region cells when create_animation=true (default: true)." }
                 }
             }),
         },
@@ -127,6 +141,8 @@ pub fn defs() -> Vec<ToolDef> {
                     "preset_path": { "type": "string", "description": "Optional path to a saved Image-to-Pixel preset .json file (loads contrast, gamma, hue_shift, dither_mode, kmeans_colors, target size, etc.)." },
                     "target_width": { "type": "integer", "minimum": 1, "maximum": 1024 },
                     "target_height": { "type": "integer", "minimum": 1, "maximum": 1024 },
+                    "tile_width": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Optional region/frame width (defaults to output image width)." },
+                    "tile_height": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Optional region/frame height (defaults to output image height)." },
                     "kmeans_colors": { "type": "integer", "minimum": 2, "maximum": 256 },
                     "dither_amount": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
                 }
@@ -158,6 +174,18 @@ pub fn handle(
                 let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 let proj = store.current_mut();
+                let (cw, ch) = proj.layers.canvas_size();
+                let mut warnings = Vec::new();
+                if x < 0
+                    || y < 0
+                    || x + img.width as i32 > cw as i32
+                    || y + img.height as i32 > ch as i32
+                {
+                    warnings.push(format!(
+                        "imported image ({}x{}) at ({x}, {y}) exceeds canvas bounds ({cw}x{ch}) and was clipped",
+                        img.width, img.height
+                    ));
+                }
                 let lid = proj.layers.active_layer_id();
                 let region = Rect2i::new(x, y, img.width as i32, img.height as i32);
                 match crate::mcp::tools::edit_layer_region_undoable(
@@ -174,7 +202,8 @@ pub fn handle(
                             "imported": true,
                             "width": img.width,
                             "height": img.height,
-                            "changed": changed
+                            "changed": changed,
+                            "warnings": warnings
                         })),
                         changed,
                     )),
@@ -186,18 +215,108 @@ pub fn handle(
                     .and_then(|s| s.to_str())
                     .unwrap_or("Imported")
                     .to_owned();
+                let req_tw = args.get("tile_width").and_then(|v| v.as_u64());
+                let req_th = args.get("tile_height").and_then(|v| v.as_u64());
+                let req_cols = args.get("cols").and_then(|v| v.as_u64());
+                let req_rows = args.get("rows").and_then(|v| v.as_u64());
+                let (tw, th) = if req_tw.is_some() || req_th.is_some() {
+                    (
+                        req_tw.unwrap_or(img.width.max(1) as u64).max(1) as u32,
+                        req_th.unwrap_or(img.height.max(1) as u64).max(1) as u32,
+                    )
+                } else if req_cols.is_some() || req_rows.is_some() {
+                    let c = req_cols.unwrap_or(1).max(1) as usize;
+                    let r = req_rows.unwrap_or(1).max(1) as usize;
+                    (
+                        (img.width / c).max(1) as u32,
+                        (img.height / r).max(1) as u32,
+                    )
+                } else {
+                    (img.width.max(1) as u32, img.height.max(1) as u32)
+                };
+                let tile_size = TileSize::new(tw, th);
+                let create_anim = args
+                    .get("create_animation")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let skip_empty = args
+                    .get("skip_empty_regions")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let delay_ms = args
+                    .get("delay_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(100)
+                    .max(10) as u32;
+                let anim_name = args
+                    .get("animation_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Animation 1");
+
                 let _ = store.new_project(pname, img.width, img.height);
                 let proj = store.current_mut();
+                proj.tile_size = tile_size;
                 let lid = proj.layers.active_layer_id();
                 if let Some(layer) = proj.layers.layer_mut(lid) {
                     let rect = Rect2i::new(0, 0, img.width as i32, img.height as i32);
                     let _ = layer.buffer.blit_region(rect, &img.rgba);
                 }
+
+                proj.animations = AnimationSet::new();
+                if create_anim {
+                    let seq = proj.animations.active_mut();
+                    seq.set_name(anim_name);
+                    seq.set_looping(true);
+                    let tw_u = tile_size.w as usize;
+                    let th_u = tile_size.h as usize;
+                    let grid_cols = img.width / tw_u;
+                    let grid_rows = img.height / th_u;
+                    let mut frame_idx = 0usize;
+                    for row in 0..grid_rows {
+                        for col in 0..grid_cols {
+                            let rx = col * tw_u;
+                            let ry = row * th_u;
+                            if skip_empty {
+                                let mut has_pixel = false;
+                                'scan: for py in ry..(ry + th_u) {
+                                    for px in rx..(rx + tw_u) {
+                                        let a = img.rgba[(py * img.width + px) * 4 + 3];
+                                        if a > 0 {
+                                            has_pixel = true;
+                                            break 'scan;
+                                        }
+                                    }
+                                }
+                                if !has_pixel {
+                                    continue;
+                                }
+                            }
+                            let r = Rect2i::new(rx as i32, ry as i32, tw_u as i32, th_u as i32);
+                            seq.push(Frame::new(
+                                Region::new(r, format!("Frame {frame_idx}")),
+                                delay_ms,
+                            ));
+                            frame_idx += 1;
+                        }
+                    }
+                }
+                sync_animation_controller(proj);
                 proj.mark_dirty();
-                Some((
-                    ToolCallResult::json(&project_summary_json(store.current())),
-                    true,
-                ))
+
+                let mut warnings = Vec::new();
+                if img.width % (tile_size.w as usize) != 0
+                    || img.height % (tile_size.h as usize) != 0
+                {
+                    warnings.push(format!(
+                        "imported image ({}x{}) is not an exact multiple of tile_size ({}x{})",
+                        img.width, img.height, tile_size.w, tile_size.h
+                    ));
+                }
+                let mut summary = project_summary_json(store.current());
+                if let Some(obj) = summary.as_object_mut() {
+                    obj.insert("warnings".to_owned(), json!(warnings));
+                }
+                Some((ToolCallResult::json(&summary), true))
             }
         }
         "import_pyxel" => {
@@ -221,6 +340,7 @@ pub fn handle(
                     proj.layers = imp.layers;
                     proj.tile_palette = imp.tile_palette;
                     proj.animations = imp.animations;
+                    sync_animation_controller(proj);
                     if let Some(pal) = imp.palette {
                         if proj.palettes.is_empty() {
                             proj.palettes.push(pal);
@@ -263,6 +383,7 @@ pub fn handle(
                     proj.tile_size = crate::core::tilemap::TileSize::new(imp.frame_w.max(1), imp.frame_h.max(1));
                     proj.layers = imp.layers;
                     proj.animations = imp.animations;
+                    sync_animation_controller(proj);
                     if let Some(pal) = imp.palette {
                         if proj.palettes.is_empty() {
                             proj.palettes.push(pal);
@@ -542,6 +663,19 @@ pub fn handle(
                 .to_owned();
             let _ = store.new_project(pname, out.width as usize, out.height as usize);
             let proj = store.current_mut();
+            let tw = args
+                .get("tile_width")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or_else(|| out.width.max(1));
+            let th = args
+                .get("tile_height")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or_else(|| out.height.max(1));
+            proj.tile_size = TileSize::new(tw.max(1), th.max(1));
+            proj.animations = AnimationSet::new();
+            sync_animation_controller(proj);
             let lid = proj.layers.active_layer_id();
             if let Some(layer) = proj.layers.layer_mut(lid) {
                 let rect = Rect2i::new(0, 0, out.width as i32, out.height as i32);

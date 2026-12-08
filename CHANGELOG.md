@@ -2,6 +2,28 @@
 
 All notable changes to **Pyxross Workshop** are documented in this file.
 
+## [0.9.6] - 2026-12-08
+
+### Added
+- **MCP Region-Aware & Pixel-Art Inspection/Drawing Tools:**
+  - `project_set_tile_size`: dynamically updates a project's region/frame cell size (`tile_width × tile_height`), resizes layer tilemaps, clears caches, and reports `region_grid` plus alignment warnings.
+  - `draw_ascii_grid`: draws a complete sprite or tile from a compact 2D character grid and palette legend (supports `x`/`y` or `region: {col, row}`) in a single undoable operation.
+  - `canvas_inspect_ascii`: returns a compact 2D ASCII pixel map, exact hex color legend with counts, and tight non-transparent bounding box for a region or rectangle.
+  - `canvas_analyze`: computes color histogram, opaque/transparent pixel counts, tight bounding box, and an `occupied_regions` map across the region grid.
+  - `palette_extract_from_canvas`: extracts dominant non-transparent colors from a canvas, layer, rectangle, or region and optionally applies them to the project palette.
+  - Added `region: {col, row}` addressing to `canvas_snapshot`, `canvas_read_pixels`, `draw_clear_rect`, and `anim_add_frames` (also supports `region_index`), plus `region_grid` metadata in `project_get_info` and all project summaries.
+
+### Changed
+- **Brush Selection Shortcut:** reassigned the default Brush Selection Tool shortcut from `B` to `Z` (right under the left hand in the WASD cluster, with Tile Tool `Z` vertical-flip conflict protection).
+- **Selection Persistence Across Layers & Panels:** switching layers (`Select`, `Add`, `CreateGroup`, `Ungroup`, `ReorderDropped`) now preserves the active selection mask and recaptures its pixel snapshot on the newly active layer; clicking outside the canvas/workspace no longer auto-deselects.
+- **Arrow-Key Selection Mask Movement:** pressing arrow keys with an active selection and no active transform now moves only the selection mask without lifting pixels into a transform (transform lift remains explicitly triggered by `Ctrl + Left-Click`).
+- **MCP Region = Frame Guidance & Defaults:** expanded MCP `initialize` instructions and tool schemas to clearly document the `tile_width × tile_height` Region = Frame model; `project_new` no longer creates a phantom 4-frame empty `"Animation 1"` by default (`create_default_animation: false`); `import_png` and `img2pixel_convert` default `tile_size` to the image dimensions (with optional `tile_width`/`tile_height`, `cols`/`rows`, and `create_animation`).
+
+### Fixed
+- **Disjoint Multi-Selection Flip:** fixed `flip_selected_command` (and MCP `selection_flip` mask sync) so flipping multiple disjoint selected regions leaves unselected pixels between them completely untouched and clears vacated asymmetric cells.
+- **Brush Selection Preview Outside Selection Mask:** `BrushSelector` brush cursor preview is no longer clipped to the active selection mask on either the main canvas or the Frame Edit canvas.
+- **MCP Animation Controller Sync:** `import_pyxel` and `import_aseprite` now synchronize `AnimationController` after loading imported animations.
+
 ## [0.9.5] - 2026-12-04
 
 ### Added

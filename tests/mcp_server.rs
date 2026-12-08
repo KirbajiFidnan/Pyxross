@@ -313,3 +313,297 @@ fn mcp_streamable_http_server_end_to_end() {
 
     srv.stop();
 }
+
+#[test]
+fn mcp_region_frame_guidance_project_and_anim_tools() {
+    let mut store = new_store();
+
+    // 1. initialize instructions teach Region = Frame model
+    let (init_resp, _) = handle_jsonrpc(
+        &mut store,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }),
+    );
+    let instructions = init_resp.unwrap()["result"]["instructions"]
+        .as_str()
+        .expect("instructions string")
+        .to_owned();
+    assert!(
+        instructions.contains("REGION = FRAME") && instructions.contains("draw_ascii_grid"),
+        "expected Region=Frame & workflow guidance in instructions"
+    );
+
+    // 2. project_new defaults to 0 phantom frames and includes region_grid
+    let proj = tool_json(
+        &mut store,
+        "project_new",
+        json!({
+            "name": "HeroSheet",
+            "width": 64,
+            "height": 32,
+            "tile_width": 16,
+            "tile_height": 16
+        }),
+    );
+    assert_eq!(proj["region_grid"]["cols"], 4);
+    assert_eq!(proj["region_grid"]["rows"], 2);
+    assert_eq!(proj["region_grid"]["total_regions"], 8);
+    assert_eq!(proj["region_grid"]["exact_fit"], true);
+    assert_eq!(
+        proj["animations"][0]["frame_count"], 0,
+        "project_new should not create 4 phantom frames by default"
+    );
+    assert_eq!(store.current().animation.frame_count(), 0);
+
+    // 3. project_new with create_default_animation=true populates default frames
+    let proj_with_anim = tool_json(
+        &mut store,
+        "project_new",
+        json!({
+            "name": "DefaultAnim",
+            "width": 64,
+            "height": 16,
+            "tile_width": 16,
+            "tile_height": 16,
+            "create_default_animation": true
+        }),
+    );
+    assert_eq!(proj_with_anim["animations"][0]["frame_count"], 4);
+    assert_eq!(store.current().animation.frame_count(), 4);
+
+    // 4. project_set_tile_size updates tile_size and warns on canvas/frame mismatch
+    let set_ts = tool_json(
+        &mut store,
+        "project_set_tile_size",
+        json!({ "tile_width": 20, "tile_height": 16 }),
+    );
+    assert_eq!(set_ts["tile_size"]["width"], 20);
+    assert_eq!(set_ts["tile_size"]["height"], 16);
+    assert_eq!(set_ts["region_grid"]["exact_fit"], false);
+    assert_eq!(set_ts["region_grid"]["remainder_x"], 4);
+    assert!(
+        !set_ts["warnings"].as_array().unwrap().is_empty(),
+        "expected warnings on non-multiple tile size & mismatched frames"
+    );
+
+    // 5. canvas_resize with atomic tile_width/tile_height
+    let resized = tool_json(
+        &mut store,
+        "canvas_resize",
+        json!({ "width": 48, "height": 16, "tile_width": 16, "tile_height": 16 }),
+    );
+    assert_eq!(resized["region_grid"]["cols"], 3);
+    assert_eq!(resized["region_grid"]["rows"], 1);
+    assert_eq!(resized["region_grid"]["exact_fit"], true);
+    assert!(resized["warnings"].as_array().unwrap().is_empty());
+
+    // 6. anim_add_frames with {col, row} and {region_index}, plus misaligned warning
+    let added = tool_json(
+        &mut store,
+        "anim_add_frames",
+        json!({
+            "replace": true,
+            "frames": [
+                { "col": 0, "row": 0, "delay_ms": 120 },
+                { "region_index": 2, "delay_ms": 140 }
+            ]
+        }),
+    );
+    assert_eq!(added["added"], 2);
+    assert_eq!(added["total_frames"], 2);
+    assert!(added["warnings"].as_array().unwrap().is_empty());
+
+    let listed = tool_json(&mut store, "anim_list", json!({}));
+    let frames = listed["animations"][0]["frames"].as_array().unwrap();
+    assert_eq!(frames[0]["rect"], json!({ "x": 0, "y": 0, "width": 16, "height": 16 }));
+    assert_eq!(frames[1]["rect"], json!({ "x": 32, "y": 0, "width": 16, "height": 16 }));
+
+    let misaligned = tool_json(
+        &mut store,
+        "anim_add_frames",
+        json!({
+            "frames": [{ "x": 3, "y": 0, "width": 10, "height": 10 }]
+        }),
+    );
+    assert!(!misaligned["warnings"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn mcp_import_png_region_grid_and_auto_animation() {
+    let mut store = new_store();
+    let dir = std::env::temp_dir().join("pyxross_mcp_import_test");
+    let _ = std::fs::create_dir_all(&dir);
+    let png_path = dir.join("sheet_3x1.png");
+
+    // Create a 24x8 PNG (3 regions of 8x8): region 0 has red, region 1 is empty, region 2 has blue
+    let (w, h) = (24usize, 8usize);
+    let mut rgba = vec![0u8; w * h * 4];
+    // Region (0,0) pixel (1,1) = red
+    let idx0 = (1 * w + 1) * 4;
+    rgba[idx0..idx0 + 4].copy_from_slice(&[255, 0, 0, 255]);
+    // Region (2,0) pixel (17,2) = blue
+    let idx2 = (2 * w + 17) * 4;
+    rgba[idx2..idx2 + 4].copy_from_slice(&[0, 0, 255, 255]);
+    let png_bytes = pyxross::core::png_codec::encode_png(w, h, &rgba).expect("encode test png");
+    std::fs::write(&png_path, &png_bytes).expect("write test png");
+
+    // 1. Default import_png -> 1x1 region matching full image, 0 phantom frames
+    let single = tool_json(
+        &mut store,
+        "import_png",
+        json!({ "path": png_path.to_string_lossy() }),
+    );
+    assert_eq!(single["tile_size"], json!({ "width": 24, "height": 8 }));
+    assert_eq!(single["region_grid"]["cols"], 1);
+    assert_eq!(single["region_grid"]["rows"], 1);
+    assert_eq!(single["animations"][0]["frame_count"], 0);
+
+    // 2. import_png with cols/rows + create_animation (skip_empty_regions=true by default)
+    let sheet = tool_json(
+        &mut store,
+        "import_png",
+        json!({
+            "path": png_path.to_string_lossy(),
+            "cols": 3,
+            "rows": 1,
+            "create_animation": true,
+            "animation_name": "Walk",
+            "delay_ms": 80
+        }),
+    );
+    assert_eq!(sheet["tile_size"], json!({ "width": 8, "height": 8 }));
+    assert_eq!(sheet["region_grid"]["cols"], 3);
+    assert_eq!(sheet["region_grid"]["rows"], 1);
+    assert_eq!(sheet["animations"][0]["name"], "Walk");
+    assert_eq!(
+        sheet["animations"][0]["frame_count"], 2,
+        "middle empty region should be skipped when skip_empty_regions=true"
+    );
+    assert_eq!(store.current().animation.frame_count(), 2);
+
+    let _ = std::fs::remove_file(&png_path);
+}
+
+#[test]
+fn mcp_ascii_grid_inspect_analyze_palette_and_selection_flip() {
+    let mut store = new_store();
+    tool_json(
+        &mut store,
+        "project_new",
+        json!({
+            "name": "SpriteLab",
+            "width": 16,
+            "height": 8,
+            "tile_width": 8,
+            "tile_height": 8
+        }),
+    );
+
+    // Draw a 4x4 sprite into region (1, 0) using draw_ascii_grid
+    let drawn = tool_json(
+        &mut store,
+        "draw_ascii_grid",
+        json!({
+            "region": { "col": 1, "row": 0 },
+            "legend": {
+                ".": null,
+                "#": "#112233",
+                "R": "#ff0000"
+            },
+            "rows": [
+                ".##.",
+                "#RR#",
+                "#RR#",
+                ".##."
+            ]
+        }),
+    );
+    assert_eq!(drawn["origin"], json!({ "x": 8, "y": 0 }));
+    assert_eq!(drawn["pixels_written"], 12);
+    assert_eq!(drawn["changed"], true);
+
+    // Inspect region (1, 0) with canvas_inspect_ascii
+    let ascii = tool_json(
+        &mut store,
+        "canvas_inspect_ascii",
+        json!({ "region": { "col": 1, "row": 0 } }),
+    );
+    assert_eq!(ascii["origin"], json!({ "x": 8, "y": 0 }));
+    assert_eq!(ascii["non_transparent_pixels"], 12);
+    assert_eq!(ascii["unique_colors"], 2);
+    assert_eq!(
+        ascii["bounding_box"],
+        json!({ "x": 8, "y": 0, "width": 4, "height": 4 })
+    );
+    // Most frequent color (#112233ff, 8 px) -> 'A'; second (#ff0000ff, 4 px) -> 'B'
+    assert_eq!(ascii["legend"]["A"]["hex"], "#112233ff");
+    assert_eq!(ascii["legend"]["A"]["count"], 8);
+    assert_eq!(ascii["legend"]["B"]["hex"], "#ff0000ff");
+    assert_eq!(ascii["legend"]["B"]["count"], 4);
+    assert_eq!(ascii["rows"][0], ".AA.....");
+    assert_eq!(ascii["rows"][1], "ABBA....");
+
+    // canvas_snapshot with region {col, row} includes tile_size & region_grid metadata
+    let snap = call_tool(
+        &mut store,
+        "canvas_snapshot",
+        json!({ "region": { "col": 1, "row": 0 }, "scale": 2, "checkerboard": true }),
+    );
+    let snap_meta: Value = serde_json::from_str(snap["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap_meta["rect"], json!({ "x": 8, "y": 0, "width": 8, "height": 8 }));
+    assert_eq!(snap_meta["region_grid"]["cols"], 2);
+
+    // canvas_analyze detects only region (1, 0) as occupied
+    let analysis = tool_json(&mut store, "canvas_analyze", json!({}));
+    assert_eq!(analysis["opaque_pixels"], 12);
+    assert_eq!(analysis["unique_colors"], 2);
+    assert_eq!(analysis["total_occupied_regions"], 1);
+    assert_eq!(analysis["occupied_regions"][0]["col"], 1);
+    assert_eq!(analysis["occupied_regions"][0]["row"], 0);
+    assert_eq!(analysis["occupied_regions"][0]["pixel_count"], 12);
+    assert_eq!(analysis["color_histogram"][0]["hex"], "#112233ff");
+
+    // palette_extract_from_canvas extracts and applies to active palette
+    let pal = tool_json(
+        &mut store,
+        "palette_extract_from_canvas",
+        json!({ "apply_to_palette": true, "name": "ExtractedSprite" }),
+    );
+    assert_eq!(pal["applied"], true);
+    assert_eq!(pal["count"], 2);
+    let current_pal = tool_json(&mut store, "palette_get", json!({}));
+    assert_eq!(current_pal["name"], "ExtractedSprite");
+    assert_eq!(current_pal["colors"], json!(["#112233ff", "#ff0000ff"]));
+
+    // selection_flip mirrors asymmetric mask in sync
+    tool_json(
+        &mut store,
+        "selection_lasso",
+        json!({
+            "points": [[8, 0], [11, 0], [11, 1], [9, 1], [9, 3], [8, 3]]
+        }),
+    );
+    let before_mask = store.current().selection.as_ref().unwrap().mask().expect("lasso mask").to_vec();
+    let flipped = tool_json(&mut store, "selection_flip", json!({ "axis": "horizontal" }));
+    assert_eq!(flipped["flipped"], true);
+    let after_mask = store.current().selection.as_ref().unwrap().mask().expect("mirrored mask").to_vec();
+    assert_ne!(
+        before_mask, after_mask,
+        "asymmetric selection mask should be mirrored after selection_flip"
+    );
+
+    // draw_clear_rect with region {col, row} clears region (1, 0)
+    let cleared = tool_json(
+        &mut store,
+        "draw_clear_rect",
+        json!({ "region": { "col": 1, "row": 0 } }),
+    );
+    assert_eq!(cleared["changed"], true);
+    let after_clear = tool_json(&mut store, "canvas_analyze", json!({}));
+    assert_eq!(after_clear["opaque_pixels"], 0);
+    assert_eq!(after_clear["total_occupied_regions"], 0);
+}

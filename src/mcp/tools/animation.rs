@@ -6,6 +6,7 @@ use crate::core::math::Rect2i;
 use crate::core::model::frame::Frame;
 use crate::core::model::region::Region;
 use crate::mcp::protocol::{ToolCallResult, ToolDef};
+use crate::mcp::tools::sync_animation_controller;
 use crate::ui::project::ProjectStore;
 
 pub fn defs() -> Vec<ToolDef> {
@@ -47,7 +48,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "anim_add_frames",
-            description: "Append one or more frames to the active animation. Each frame specifies `{x, y, width, height, delay_ms?, name?}` referencing a rect on the canvas.",
+            description: "Append one or more region-based frames to the active animation. Prefer addressing by region grid `{col, row}` or row-major `{region_index}` (automatically sized to project tile_size). Legacy explicit `{x, y, width, height}` is also supported.",
             input_schema: json!({
                 "type": "object",
                 "required": ["frames"],
@@ -57,12 +58,14 @@ pub fn defs() -> Vec<ToolDef> {
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "required": ["x", "y", "width", "height"],
                             "properties": {
-                                "x": { "type": "integer" },
-                                "y": { "type": "integer" },
-                                "width": { "type": "integer", "minimum": 1 },
-                                "height": { "type": "integer", "minimum": 1 },
+                                "col": { "type": "integer", "minimum": 0, "description": "Region column (0-based). Pair with row." },
+                                "row": { "type": "integer", "minimum": 0, "description": "Region row (0-based). Pair with col." },
+                                "region_index": { "type": "integer", "minimum": 0, "description": "Row-major region index (0..cols*rows-1)." },
+                                "x": { "type": "integer", "description": "Legacy explicit pixel X." },
+                                "y": { "type": "integer", "description": "Legacy explicit pixel Y." },
+                                "width": { "type": "integer", "minimum": 1, "description": "Legacy explicit pixel width." },
+                                "height": { "type": "integer", "minimum": 1, "description": "Legacy explicit pixel height." },
                                 "delay_ms": { "type": "integer", "minimum": 10 },
                                 "name": { "type": "string" }
                             }
@@ -219,16 +222,34 @@ pub fn handle(
                     seq.remove(0);
                 }
             }
+            let (cw, ch) = proj.layers.canvas_size();
+            let tw = proj.tile_size.w.max(1) as i32;
+            let th = proj.tile_size.h.max(1) as i32;
+            let grid_cols = ((cw as i32) / tw).max(1);
             let mut added = 0usize;
+            let mut warnings = Vec::new();
             for (i, f) in frames_val.iter().enumerate() {
-                let (Some(x), Some(y), Some(w), Some(h)) = (
+                let (x, y, w, h) = if let (Some(col), Some(row)) = (
+                    f.get("col").and_then(|v| v.as_u64()).map(|v| v as i32),
+                    f.get("row").and_then(|v| v.as_u64()).map(|v| v as i32),
+                ) {
+                    (col.saturating_mul(tw), row.saturating_mul(th), tw, th)
+                } else if let Some(ridx) = f.get("region_index").and_then(|v| v.as_u64()).map(|v| v as i32) {
+                    let col = ridx % grid_cols;
+                    let row = ridx / grid_cols;
+                    (col.saturating_mul(tw), row.saturating_mul(th), tw, th)
+                } else if let (Some(x), Some(y), Some(w), Some(h)) = (
                     f.get("x").and_then(|v| v.as_i64()).map(|v| v as i32),
                     f.get("y").and_then(|v| v.as_i64()).map(|v| v as i32),
                     f.get("width").and_then(|v| v.as_i64()).map(|v| v as i32),
                     f.get("height").and_then(|v| v.as_i64()).map(|v| v as i32),
-                ) else {
+                ) {
+                    (x, y, w, h)
+                } else {
                     return Some((
-                        ToolCallResult::error(format!("frames[{i}] requires x, y, width, height")),
+                        ToolCallResult::error(format!(
+                            "frames[{i}] requires {{col, row}}, {{region_index}}, or {{x, y, width, height}}"
+                        )),
                         false,
                     ));
                 };
@@ -236,6 +257,16 @@ pub fn handle(
                     return Some((
                         ToolCallResult::error(format!("frames[{i}] width/height must be positive")),
                         false,
+                    ));
+                }
+                if x < 0 || y < 0 || x + w > cw as i32 || y + h > ch as i32 {
+                    warnings.push(format!(
+                        "frames[{i}] rect ({x},{y},{w}x{h}) exceeds canvas bounds ({cw}x{ch})"
+                    ));
+                }
+                if w != tw || h != th || x % tw != 0 || y % th != 0 {
+                    warnings.push(format!(
+                        "frames[{i}] rect ({x},{y},{w}x{h}) is not aligned to project tile_size ({tw}x{th})"
                     ));
                 }
                 let delay = f.get("delay_ms").and_then(|v| v.as_u64()).unwrap_or(100) as u32;
@@ -249,12 +280,13 @@ pub fn handle(
                     added += 1;
                 }
             }
-            sync_controller(proj);
+            sync_animation_controller(proj);
             proj.mark_dirty();
             Some((
                 ToolCallResult::json(&json!({
                     "added": added,
-                    "total_frames": proj.animations.active_ref().len()
+                    "total_frames": proj.animations.active_ref().len(),
+                    "warnings": warnings
                 })),
                 true,
             ))
@@ -322,10 +354,5 @@ pub fn handle(
 }
 
 fn sync_controller(proj: &mut crate::ui::project::ProjectSession) {
-    let delays = proj.effective_frame_delays();
-    let count = proj.sequence().len();
-    let looping = proj.sequence().looping();
-    proj.animation.set_delays(delays);
-    proj.animation.set_frame_count(count);
-    proj.animation.set_looping(looping);
+    sync_animation_controller(proj);
 }
