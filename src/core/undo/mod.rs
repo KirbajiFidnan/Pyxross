@@ -13,6 +13,7 @@ use crate::core::buffer::PixelBuffer;
 use crate::core::math::Rect2i;
 use crate::core::model::{AnimationSet, LayerId, LayerStack};
 use crate::core::tile_edit;
+use crate::core::select::Selection;
 use crate::core::tilemap::{TileCell, TileId, TilePalette, TileSize};
 
 // ---------------------------------------------------------------------------
@@ -498,6 +499,77 @@ pub struct UndoStack {
 impl Default for UndoStack {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SelectionCommand
+// ---------------------------------------------------------------------------
+
+/// Undoable selection state transition (`before` <-> `after`).
+///
+/// Selection lives on the document session rather than inside `LayerStack`, so
+/// `undo_document` / `redo_document` inspect this command via downcast (just
+/// like `ResizeCanvasCommand`) to restore the exact selection shape when the
+/// user steps across a selection change, while leaving the active selection
+/// intact across normal pixel/layer undo/redo operations.
+pub struct SelectionCommand {
+    name: &'static str,
+    before: Option<Selection>,
+    after: Option<Selection>,
+    undone: bool,
+}
+
+impl SelectionCommand {
+    pub fn new(
+        name: &'static str,
+        before: Option<Selection>,
+        after: Option<Selection>,
+    ) -> Self {
+        Self {
+            name,
+            before,
+            after,
+            undone: false,
+        }
+    }
+
+    pub fn before_selection(&self) -> Option<&Selection> {
+        self.before.as_ref()
+    }
+
+    pub fn after_selection(&self) -> Option<&Selection> {
+        self.after.as_ref()
+    }
+}
+
+impl Command for SelectionCommand {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn undo(&mut self, _context: &mut CommandContext) -> bool {
+        if self.undone {
+            return false;
+        }
+        self.undone = true;
+        true
+    }
+
+    fn redo(&mut self, _context: &mut CommandContext) -> bool {
+        if !self.undone {
+            return false;
+        }
+        self.undone = false;
+        true
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
     }
 }
 

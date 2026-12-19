@@ -238,6 +238,11 @@ impl Selection {
         self.rect
     }
 
+    /// Returns true when two selections cover the exact same bounding box and mask.
+    pub fn same_shape(&self, other: &Self) -> bool {
+        self.rect == other.rect && self.mask == other.mask
+    }
+
     /// The captured RGBA8 pixels of the selection box (holes zeroed for masks).
     pub fn snapshot(&self) -> &[u8] {
         &self.snapshot

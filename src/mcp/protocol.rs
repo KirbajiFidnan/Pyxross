@@ -213,7 +213,17 @@ pub fn initialize_result(client_protocol: Option<&str>) -> Value {
             "- Inspect structure: project_get_info + canvas_analyze (occupied regions, color histogram, tight bbox).\n",
             "- Inspect visually: canvas_snapshot(region={col,row}, scale=4, checkerboard=true, grid=true) for visual overview AND canvas_inspect_ascii(region={col,row}) for pixel-exact coordinates & exact hex colors.\n",
             "- Draw precisely: use draw_ascii_grid (palette legend + 2D character grid) to draw complete sprites/tiles in one undoable call without coordinate math errors, or draw_* primitives.\n",
-            "- Animate cleanly: use anim_add_frames with region {col, row} or {region_index} addressing."
+            "- Animate cleanly: use anim_add_frames with region {col, row} or {region_index} addressing.\n\n",
+            "AI PIXEL-ART CAD, 2.5D SHADING & LINTER WORKFLOW:\n",
+            "- compile_sprite: declaratively compile multi-layer sprites (shapes, symmetry, 2.5D shading, inter-layer AO, sel-out outlines, autofix, lint) in one atomic undoable step.\n",
+            "- palette_synthesize_ramp: synthesize OKLab hue-shifted dark-to-light pixel-art ramps from a base color or extract ramps from canvas.\n",
+            "- draw_construct: pixel-perfect splines, tapered capsules/limb chains, 2D SDF booleans, cylindrical surface wrap, and symmetry with alpha/palette/silhouette clip locks.\n",
+            "- draw_auto_shade: non-pillow 2.5D shading (cylinder_v, cylinder_h, dome, flat_bevel, drape), inter-layer occluder AO, material shaders (matte, metal, cloth, rough_cluster), and pixel-art dithering.\n",
+            "- draw_auto_outline: outside/inside 1px outlines, directional sel-out, and inter-layer articulation seams.\n",
+            "- canvas_perceive: connected components + adjacency graph, Zhang-Suen skeleton/constrictions, and layer-fit overhang/gap audit.\n",
+            "- canvas_diagnostic_snapshot: zoom PNG with exact coordinate rulers, pixel grid, component boxes, and lint defect overlays.\n",
+            "- canvas_lint & canvas_autofix: detect and safely fix pinholes, exterior orphans, L-corner doubles, jaggies, banding, pillow-shading, and palette leaks.\n",
+            "- edit_component_or_warp: surgical component move/erase/recolor/RotSprite-rotate or palette-pure piecewise anchor warp."
         )
     })
 }

@@ -527,6 +527,30 @@ const APP_OWNERSHIP: &[AppOwnership] = &[
         lifecycle: "opened on demand and persists across project switches",
     },
     AppOwnership {
+        field: "last_portable_autosave",
+        owner: AppOwner::ShellGlobal,
+        rationale: "5-minute portable autosave timer tracks unsaved work across all open tabs",
+        lifecycle: "started when any tab becomes dirty and reset on clean or after autosave",
+    },
+    AppOwnership {
+        field: "mcp_server_host",
+        owner: AppOwner::ShellGlobal,
+        rationale: "floating MCP Server panel host is shell-global",
+        lifecycle: "opened on demand and mirrors the embedded localhost MCP server",
+    },
+    AppOwnership {
+        field: "portable_autosaves_dir",
+        owner: AppOwner::ShellGlobal,
+        rationale: "program-local autosaves directory shared by all open projects",
+        lifecycle: "resolved on app resume next to the executable or AppImage",
+    },
+    AppOwnership {
+        field: "recent_projects",
+        owner: AppOwner::ShellGlobal,
+        rationale: "File -> Recent Projects MRU list is user-wide",
+        lifecycle: "loaded on startup and persisted on project save/open/clear",
+    },
+    AppOwnership {
         field: "exit_guard_queue",
         owner: AppOwner::ShellGlobal,
         rationale: "pending dirty projects awaiting close confirmation",

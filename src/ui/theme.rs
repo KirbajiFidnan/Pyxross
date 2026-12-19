@@ -240,6 +240,21 @@ impl ThemeColors {
         egui::Color32::from_rgb(10, 10, 14)
     }
 
+    /// Status indicator dot color when the embedded MCP server is running.
+    pub const fn mcp_status_running32(&self) -> egui::Color32 {
+        egui::Color32::from_rgb(92, 204, 128)
+    }
+
+    /// Status indicator dot color when the embedded MCP server is stopped.
+    pub const fn mcp_status_stopped32(&self) -> egui::Color32 {
+        egui::Color32::from_rgb(140, 145, 155)
+    }
+
+    /// Status error text color for the embedded MCP server panel.
+    pub const fn mcp_status_error32(&self) -> egui::Color32 {
+        egui::Color32::from_rgb(230, 96, 96)
+    }
+
     /// The `onion_skin_prev_tint` token as a core [`Color`] — OPAQUE light
     /// orange. The painter applies the 75/255 onion-preview alpha.
     pub fn onion_skin_prev_tint(&self) -> Color {

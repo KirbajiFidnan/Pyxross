@@ -3,6 +3,8 @@
 /target-linux-portable
 /target-windows-gnu
 /dist
+/autosaves
+/.agents
 
 # Knowledge graph / AI tooling artifacts (not project source)
 /graphify-out

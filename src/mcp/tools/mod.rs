@@ -1,6 +1,7 @@
 //! Modular MCP tool registry and shared parsing/undo helpers.
 
 pub mod animation;
+pub mod assist;
 pub mod draw;
 pub mod editor;
 pub mod io_tools;
@@ -34,6 +35,7 @@ pub fn all_tool_defs() -> Vec<ToolDef> {
     defs.extend(palette::defs());
     defs.extend(io_tools::defs());
     defs.extend(editor::defs());
+    defs.extend(assist::defs());
     defs
 }
 
@@ -72,6 +74,9 @@ pub fn dispatch_tool(
         return res;
     }
     if let Some(res) = editor::handle(store, name, args) {
+        return res;
+    }
+    if let Some(res) = assist::handle(store, name, args) {
         return res;
     }
     (ToolCallResult::error(format!("Unknown tool: {name}")), false)

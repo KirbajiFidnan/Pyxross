@@ -909,6 +909,10 @@ impl CanvasWidget {
             let stroke =
                 marquee_probe.map_or_else(|| live_outline_color(theme), inverted_probe_color);
             paint_live_outline(&painter, screen, stroke);
+            let anchor = ui
+                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+                .unwrap_or(screen.max);
+            paint_selection_size_hud(&painter, theme, anchor, rect.w, rect.h);
         }
 
         // The live lasso trace: the traced path closed back to its start and
@@ -919,10 +923,31 @@ impl CanvasWidget {
                     .iter()
                     .map(|&point| self.canvas_point_to_screen(camera, point))
                     .collect();
+                let mut min_x = i32::MAX;
+                let mut min_y = i32::MAX;
+                let mut max_x = i32::MIN;
+                let mut max_y = i32::MIN;
+                for &(px, py) in points {
+                    min_x = min_x.min(px);
+                    min_y = min_y.min(py);
+                    max_x = max_x.max(px);
+                    max_y = max_y.max(py);
+                }
+                let fallback = *screen.last().unwrap_or(&origin);
                 painter.add(egui::Shape::closed_line(
                     screen,
                     egui::Stroke::new(1.0, live_outline_color(theme)),
                 ));
+                let anchor = ui
+                    .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+                    .unwrap_or(fallback);
+                paint_selection_size_hud(
+                    &painter,
+                    theme,
+                    anchor,
+                    max_x - min_x + 1,
+                    max_y - min_y + 1,
+                );
             }
         }
 
@@ -944,8 +969,22 @@ impl CanvasWidget {
                 );
             }
             let outline = live_outline_color(theme);
+            let mut union: Option<Rect2i> = None;
+            let mut last_screen = egui::Rect::NOTHING;
             for &cell in cells {
-                paint_live_outline(&painter, self.canvas_rect_to_screen(camera, cell), outline);
+                let screen = self.canvas_rect_to_screen(camera, cell);
+                paint_live_outline(&painter, screen, outline);
+                last_screen = screen;
+                union = Some(match union {
+                    Some(u) => u.union(cell),
+                    None => cell,
+                });
+            }
+            if let Some(u) = union {
+                let anchor = ui
+                    .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+                    .unwrap_or(last_screen.max);
+                paint_selection_size_hud(&painter, theme, anchor, u.w, u.h);
             }
         }
 
@@ -2780,6 +2819,39 @@ struct DragMapping {
     pan: (i32, i32),
     /// The active tool's brush size (1 for the point tools).
     anchor_size: u8,
+}
+
+/// Compact `W:… H:…` readout painted to the bottom-right of the pointer while
+/// dragging a live selection (marquee, lasso, or region-cell sweep). Background,
+/// border, and text colors come directly from the active UI theme.
+fn paint_selection_size_hud(
+    painter: &egui::Painter,
+    theme: &ThemeColors,
+    anchor: egui::Pos2,
+    width: i32,
+    height: i32,
+) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let bg = theme.panel_bg32();
+    let border = theme.panel_border32();
+    let fg = theme.gizmo_outline32();
+    let text = format!("W:{width} H:{height}");
+    let text_pos = anchor + egui::vec2(14.0, 14.0);
+    let galley = painter.layout_no_wrap(text, egui::FontId::monospace(12.0), fg);
+    let bg_rect = egui::Rect::from_min_size(
+        text_pos - egui::vec2(4.0, 2.0),
+        galley.size() + egui::vec2(8.0, 4.0),
+    );
+    painter.rect(
+        bg_rect,
+        2.0,
+        bg,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(text_pos, galley, fg);
 }
 
 /// The live-gesture outline color: the marching-ants core token converted to
@@ -7516,5 +7588,41 @@ let (_, shapes) = run_frame_with_shapes_state_with_brush(
                 elapsed
             );
         }
+    }
+
+    #[test]
+    fn live_marquee_paints_size_hud_at_cursor_bottom_right() {
+        let ctx = egui::Context::default();
+        let mut widget = CanvasWidget::new();
+        widget.set_overlay(CanvasOverlay::Marquee(Rect2i::new(4, 5, 12, 7)));
+        let pointer = egui::pos2(60.0, 40.0);
+        let (_, shapes) = run_frame_with_shapes_state_with_brush(
+            &ctx,
+            vec![egui::Event::PointerMoved(pointer)],
+            &mut widget,
+            (64, 64),
+            &mut Camera::new(),
+            None,
+        );
+        let hud_text = shapes.iter().find_map(|shape| match shape {
+            egui::Shape::Text(t) if t.galley.text() == "W:12 H:7" => Some(t.pos),
+            _ => None,
+        });
+        let pos = hud_text.expect("expected live selection W:12 H:7 HUD text");
+        assert!(
+            pos.x > pointer.x && pos.y > pointer.y,
+            "selection size HUD ({pos:?}) must appear to the bottom-right of cursor ({pointer:?})"
+        );
+        let theme = Theme::default_dark().colors;
+        let has_themed_bg = shapes.iter().any(|shape| match shape {
+            egui::Shape::Rect(r) => {
+                r.fill == theme.panel_bg32() && r.stroke.color == theme.panel_border32()
+            }
+            _ => false,
+        });
+        assert!(
+            has_themed_bg,
+            "selection size HUD box must use theme panel_bg and panel_border colors"
+        );
     }
 }

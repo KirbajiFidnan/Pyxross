@@ -38,7 +38,9 @@ pub mod dock_import_pyxel_panel;
 pub mod dock_keybindings_panel;
 pub mod dock_layers_panel;
 pub mod dock_layers_settings;
+pub mod dock_mcp_server_panel;
 pub mod dock_recovery_panel;
+pub mod recent_projects;
 pub mod dock_resize_canvas_panel;
 pub mod dock_style_panel;
 pub mod dock_tile_palette_panel;
@@ -239,8 +241,69 @@ impl TransformPreviewKey {
     }
 }
 
+const MAX_PORTABLE_AUTOSAVES_PER_PROJECT: usize = 10;
+
 fn recovery_base_for(base: &std::path::Path, project: project::ProjectId) -> PathBuf {
     base.join(format!("project-{}", project.raw()))
+}
+
+/// Resolve `<program_dir>/autosaves` next to the running AppImage or executable.
+fn resolve_program_autosaves_dir() -> Option<PathBuf> {
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        if !appimage.is_empty() {
+            let p = PathBuf::from(appimage);
+            if let Some(parent) = p.parent() {
+                return Some(parent.join("autosaves"));
+            }
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("autosaves")))
+        .or_else(|| std::env::current_dir().ok().map(|dir| dir.join("autosaves")))
+}
+
+fn sanitize_autosave_stem(name: &str) -> String {
+    let trimmed = name.trim();
+    let base = trimmed
+        .strip_suffix(".pyxross")
+        .unwrap_or(trimmed);
+    let sanitized: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let collapsed = sanitized.trim_matches('_');
+    if collapsed.is_empty() {
+        "Untitled".to_owned()
+    } else {
+        collapsed.to_owned()
+    }
+}
+
+fn prune_portable_autosaves(dir: &std::path::Path, stem: &str, keep: usize) {
+    let prefix = format!("{stem}_autosave_");
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut matches: Vec<PathBuf> = read_dir
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".pyxross"))
+        })
+        .collect();
+    matches.sort();
+    while matches.len() > keep {
+        let oldest = matches.remove(0);
+        let _ = std::fs::remove_file(oldest);
+    }
 }
 
 fn workspace_layout_path() -> Option<PathBuf> {
@@ -364,6 +427,10 @@ struct App {
     /// Shared cells for the floating "Editor Options" panel (id 219).
     editor_options_host: dock_editor_options_panel::EditorOptionsHost,
     editor_options: dock_editor_options_panel::EditorOptions,
+    /// Shared cells for the dedicated floating "MCP Server" panel (id 220).
+    mcp_server_host: dock_mcp_server_panel::McpServerHost,
+    /// Persistent MRU list for File -> Recent Projects.
+    recent_projects: recent_projects::RecentProjects,
     /// Wakeup proxy for the main `winit` event loop (used by the embedded MCP server).
     event_loop_proxy: Option<EventLoopProxy<AppEvent>>,
     /// Embedded localhost MCP Streamable HTTP server (running iff `editor_options.mcp_enabled`).
@@ -521,6 +588,10 @@ struct App {
     /// R6 F3: base directory for autosaves and the recovery journal (None until
     /// resumed() resolves the config dir).
     autosave_base: Option<PathBuf>,
+    /// Portable `<program_dir>/autosaves` directory (None in headless tests).
+    portable_autosaves_dir: Option<PathBuf>,
+    /// Timestamp when the 5-minute portable autosave countdown started/last fired.
+    last_portable_autosave: Option<Instant>,
     /// Primary-button tool gesture state: armed when a press outside the canvas
     /// (on no other UI that wants the pointer) started the active tool's
     /// session without processing data. `tool_outside` tracks whether the
@@ -715,6 +786,8 @@ impl App {
             keybindings_host: dock_keybindings_panel::KeybindingsHost::new(&keymap),
             editor_options_host,
             editor_options,
+            mcp_server_host: dock_mcp_server_panel::McpServerHost::new(),
+            recent_projects: recent_projects::RecentProjects::load_user_or_default(),
             event_loop_proxy: None,
             mcp_server: None,
             mcp_last_error: None,
@@ -772,6 +845,8 @@ impl App {
             transform_preview: None,
             transform_preview_key: None,
             autosave_base: None,
+            portable_autosaves_dir: None,
+            last_portable_autosave: None,
             animation_host,
             frame_preview_feed,
             frame_edit_host,
@@ -1816,7 +1891,11 @@ impl App {
                     | top_bar::MenuAction::ImportImage2Pixel
                     | top_bar::MenuAction::Style
                     | top_bar::MenuAction::KeyBindings
+                    | top_bar::MenuAction::RecentProjects
+                    | top_bar::MenuAction::OpenRecent(_)
+                    | top_bar::MenuAction::ClearRecentProjects
                     | top_bar::MenuAction::EditorOptions
+                    | top_bar::MenuAction::McpServer
                     | top_bar::MenuAction::Credits
             )
         {
@@ -1841,7 +1920,27 @@ impl App {
             top_bar::MenuAction::ResizeCanvas => self.open_resize_canvas_panel(),
             top_bar::MenuAction::Style => self.open_style_panel(),
             top_bar::MenuAction::KeyBindings => self.open_keybindings_panel(),
+            top_bar::MenuAction::RecentProjects => {}
+            top_bar::MenuAction::OpenRecent(idx) => {
+                if let Some(path) = self.recent_projects.entries().get(idx).cloned() {
+                    if path.exists() {
+                        self.load_project(path);
+                    } else {
+                        self.recent_projects.remove(&path);
+                        self.recent_projects.save_user();
+                        self.show_status_toast(
+                            "Project not found — removed from Recent Projects.",
+                        );
+                    }
+                }
+            }
+            top_bar::MenuAction::ClearRecentProjects => {
+                self.recent_projects.clear();
+                self.recent_projects.save_user();
+                self.show_status_toast("Cleared recent projects.");
+            }
             top_bar::MenuAction::EditorOptions => self.open_editor_options_panel(),
+            top_bar::MenuAction::McpServer => self.open_mcp_server_panel(),
             top_bar::MenuAction::Credits => self.open_credits_panel(),
             top_bar::MenuAction::LoadBuiltinPalette(kind) => {
                 let pal = crate::core::palette::builtin_palette(kind);
@@ -2018,6 +2117,48 @@ impl App {
         }
     }
 
+    fn open_mcp_server_panel(&mut self) {
+        let panel_id = panel_dock::PanelId::new(dock_mcp_server_panel::MCP_SERVER_PANEL_ID);
+        self.refresh_mcp_ui_status();
+        if self.panel_dock.placement(panel_id).is_some() {
+            self.panel_dock.raise_floating(panel_id);
+            return;
+        }
+        let rect = egui::Rect::from_min_size(egui::pos2(440.0, 160.0), egui::vec2(430.0, 340.0));
+        let spec = dock_mcp_server_panel::mcp_server_panel_spec(&self.mcp_server_host, rect);
+        if self.panel_dock.add_spec(spec).is_ok() {
+            self.panel_dock.raise_floating(panel_id);
+        }
+    }
+
+    fn drain_mcp_server_panel_events(&mut self) {
+        let mut mcp_changed = false;
+        for event in self.mcp_server_host.take_events() {
+            match event {
+                dock_mcp_server_panel::McpServerEvent::SetEnabled(enabled) => {
+                    if self.editor_options.mcp_enabled != enabled {
+                        self.editor_options.mcp_enabled = enabled;
+                        self.editor_options.save_user();
+                        mcp_changed = true;
+                    }
+                }
+                dock_mcp_server_panel::McpServerEvent::SetPort(port) => {
+                    if self.editor_options.mcp_port != port {
+                        self.editor_options.mcp_port = port;
+                        self.editor_options.save_user();
+                        mcp_changed = true;
+                    }
+                }
+                dock_mcp_server_panel::McpServerEvent::StatusToast(msg) => {
+                    self.show_status_toast(msg);
+                }
+            }
+        }
+        if mcp_changed {
+            self.sync_mcp_server();
+        }
+    }
+
     fn refresh_mcp_ui_status(&self) {
         let status = match &self.mcp_server {
             Some(srv) => dock_editor_options_panel::McpUiStatus {
@@ -2033,7 +2174,12 @@ impl App {
                 last_error: self.mcp_last_error.clone(),
             },
         };
-        *self.editor_options_host.mcp_status.borrow_mut() = status;
+        *self.editor_options_host.mcp_status.borrow_mut() = status.clone();
+        let mut view = self.mcp_server_host.view.borrow_mut();
+        view.running = status.running;
+        view.port = status.port;
+        view.requests_served = status.requests_served;
+        view.last_error = status.last_error;
     }
 
     fn sync_mcp_server(&mut self) {
@@ -5212,11 +5358,37 @@ impl App {
         self.save_toast = Some((message.into(), Instant::now()));
     }
 
+    fn push_selection_change(
+        &mut self,
+        name: &'static str,
+        before: Option<Selection>,
+        after: Option<Selection>,
+    ) {
+        let unchanged = match (&before, &after) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_shape(b),
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        self.projects
+            .current_mut()
+            .undo
+            .push(Box::new(crate::core::undo::SelectionCommand::new(
+                name, before, after,
+            )));
+    }
+
     fn deselect(&mut self) {
-        let had_selection = self.projects.current().selection.is_some()
-            || self.projects.current().transform.is_some();
+        let had_transform = self.projects.current().transform.is_some();
         self.transform_session_commit();
+        let before = self.projects.current().selection.clone();
+        let had_selection = before.is_some() || had_transform;
         self.clear_selection();
+        if !had_transform {
+            self.push_selection_change("Deselect", before, None);
+        }
         if had_selection {
             self.show_status_toast("Deselect");
         }
@@ -5226,14 +5398,17 @@ impl App {
     /// floating transform first).
     fn select_all(&mut self) {
         self.transform_session_commit();
+        let before = self.projects.current().selection.clone();
         let captured = {
             let buf = &self.projects.current().layers.active_layer().buffer;
             let rect = Rect2i::new(0, 0, buf.width() as i32, buf.height() as i32);
             Selection::capture(buf, rect)
         };
+        let after = captured.clone();
         let session = self.projects.current_mut();
         session.selection = captured;
         session.gesture = SelectGesture::Idle;
+        self.push_selection_change("Select All", before, after);
         self.show_status_toast("Select All");
     }
 
@@ -5290,16 +5465,22 @@ impl App {
         mode: SelectMode,
         base: Option<Selection>,
     ) {
+        let before = base
+            .clone()
+            .or_else(|| self.projects.current().selection.clone());
         let Some(new) = new else {
             if mode == SelectMode::Replace {
                 self.projects.current_mut().selection = None;
+                self.push_selection_change("Deselect", before, None);
             }
             return;
         };
         let base = base.or_else(|| self.projects.current_mut().selection.take());
         let Some(current) = base else {
             if matches!(mode, SelectMode::Replace | SelectMode::Add) {
+                let after = Some(new.clone());
                 self.projects.current_mut().selection = Some(new);
+                self.push_selection_change("Select", before, after);
             }
             return;
         };
@@ -5311,10 +5492,14 @@ impl App {
         };
         let Some((bbox, mask)) = shape else {
             self.projects.current_mut().selection = None;
+            self.push_selection_change("Deselect", before, None);
             return;
         };
         let buf = &self.projects.current_mut().layers.active_layer().buffer;
-        self.projects.current_mut().selection = Selection::capture_mask(buf, bbox, mask);
+        let captured = Selection::capture_mask(buf, bbox, mask);
+        let after = captured.clone();
+        self.projects.current_mut().selection = captured;
+        self.push_selection_change("Select", before, after);
     }
 
     /// The dynamic-curve gizmo under the pointer this frame, if any. The hit
@@ -9456,7 +9641,7 @@ impl App {
     /// a later fill or delete hits everything the selection did not cover.  A
     /// no-op when nothing is selected.
     fn invert_selection(&mut self) {
-        let Some(sel) = &self.projects.current().selection else {
+        let Some(sel) = self.projects.current().selection.clone() else {
             return;
         };
         let (bbox, mask) = sel.inverted_shape();
@@ -9467,7 +9652,9 @@ impl App {
         ) else {
             return;
         };
+        let after = Some(inverted.clone());
         self.projects.current_mut().selection = Some(inverted);
+        self.push_selection_change("Invert Selection", Some(sel), after);
         self.show_status_toast("Selection inverted.");
     }
 
@@ -9656,7 +9843,17 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn undo_document(&mut self) {
-        self.clear_selection();
+        if self.projects.current().transform.is_some() {
+            self.cancel_transform();
+        }
+        self.projects.current_mut().gesture = SelectGesture::Idle;
+        let selection_before = self
+            .projects
+            .current()
+            .undo
+            .peek_undo()
+            .and_then(|c| c.as_any().downcast_ref::<crate::core::undo::SelectionCommand>())
+            .map(|c| c.before_selection().cloned());
         let resize_meta = self
             .projects
             .current()
@@ -9673,16 +9870,29 @@ impl App {
             project.undo.undo(&mut ctx)
         };
         if undone {
-            if let Some((tile_size, animations)) = resize_meta {
-                {
-                    let project = self.projects.current_mut();
-                    project.tile_size = tile_size;
-                    project.animations = animations;
+            if let Some(before_sel) = selection_before {
+                let project = self.projects.current_mut();
+                let buf = &project.layers.active_layer().buffer;
+                project.selection = before_sel.and_then(|s| s.recaptured(buf));
+            } else {
+                if let Some((tile_size, animations)) = resize_meta {
+                    {
+                        let project = self.projects.current_mut();
+                        project.tile_size = tile_size;
+                        project.animations = animations;
+                    }
+                    self.invalidate_host_project_cache();
+                    self.sync_anim_delays();
+                    self.texture_dirty = true;
+                    self.canvas_cache_token = None;
                 }
-                self.invalidate_host_project_cache();
-                self.sync_anim_delays();
-                self.texture_dirty = true;
-                self.canvas_cache_token = None;
+                // Preserve the active selection across non-selection undo steps,
+                // refreshing its pixel snapshot against the restored layer buffer.
+                let project = self.projects.current_mut();
+                if let Some(sel) = project.selection.as_ref() {
+                    let buf = &project.layers.active_layer().buffer;
+                    project.selection = sel.recaptured(buf);
+                }
             }
             self.projects.current_mut().mark_dirty();
             self.show_status_toast("Undo");
@@ -9690,7 +9900,17 @@ impl App {
     }
 
     fn redo_document(&mut self) {
-        self.clear_selection();
+        if self.projects.current().transform.is_some() {
+            self.cancel_transform();
+        }
+        self.projects.current_mut().gesture = SelectGesture::Idle;
+        let selection_after = self
+            .projects
+            .current()
+            .undo
+            .peek_redo()
+            .and_then(|c| c.as_any().downcast_ref::<crate::core::undo::SelectionCommand>())
+            .map(|c| c.after_selection().cloned());
         let resize_meta = self
             .projects
             .current()
@@ -9707,16 +9927,28 @@ impl App {
             project.undo.redo(&mut ctx)
         };
         if redone {
-            if let Some((tile_size, animations)) = resize_meta {
-                {
-                    let project = self.projects.current_mut();
-                    project.tile_size = tile_size;
-                    project.animations = animations;
+            if let Some(after_sel) = selection_after {
+                let project = self.projects.current_mut();
+                let buf = &project.layers.active_layer().buffer;
+                project.selection = after_sel.and_then(|s| s.recaptured(buf));
+            } else {
+                if let Some((tile_size, animations)) = resize_meta {
+                    {
+                        let project = self.projects.current_mut();
+                        project.tile_size = tile_size;
+                        project.animations = animations;
+                    }
+                    self.invalidate_host_project_cache();
+                    self.sync_anim_delays();
+                    self.texture_dirty = true;
+                    self.canvas_cache_token = None;
                 }
-                self.invalidate_host_project_cache();
-                self.sync_anim_delays();
-                self.texture_dirty = true;
-                self.canvas_cache_token = None;
+                // Preserve the active selection across non-selection redo steps.
+                let project = self.projects.current_mut();
+                if let Some(sel) = project.selection.as_ref() {
+                    let buf = &project.layers.active_layer().buffer;
+                    project.selection = sel.recaptured(buf);
+                }
             }
             self.projects.current_mut().mark_dirty();
             self.show_status_toast("Redo");
@@ -11014,6 +11246,8 @@ impl App {
                 session.name = name.clone();
                 session.mark_saved();
                 self.projects.current_mut().last_error = None;
+                self.recent_projects.record(&path);
+                self.recent_projects.save_user();
                 self.save_toast = Some((format!("{name} saved."), Instant::now()));
                 self.update_title();
                 self.clear_active_recovery();
@@ -11046,6 +11280,8 @@ impl App {
         }
         if let Some(project) = self.projects.find_by_path(&path) {
             let _ = self.activate_project(project);
+            self.recent_projects.record(&path);
+            self.recent_projects.save_user();
             self.update_title();
             return;
         }
@@ -11082,6 +11318,8 @@ impl App {
                 session.name = name.clone();
                 session.mark_saved();
                 self.projects.current_mut().last_error = None;
+                self.recent_projects.record(&path);
+                self.recent_projects.save_user();
                 self.save_toast = Some((format!("{name} saved."), Instant::now()));
                 self.update_title();
                 self.clear_active_recovery();
@@ -11506,6 +11744,90 @@ impl App {
             Err(err) => {
                 self.projects.current_mut().last_error = Some(format!("Autosave failed: {err}"));
             }
+        }
+    }
+
+    /// Write portable single-file `.pyxross` backups for every dirty open tab
+    /// into `<program_dir>/autosaves/`. Never clears `dirty` or modifies `path`
+    /// or `recent_projects`.
+    fn perform_portable_autosaves(&mut self, now: Instant) -> usize {
+        let Some(dir) = self.portable_autosaves_dir.clone() else {
+            return 0;
+        };
+        let dirty_tabs: Vec<(project::ProjectId, String, Document)> = self
+            .projects
+            .tabs()
+            .into_iter()
+            .filter(|t| t.dirty)
+            .filter_map(|t| {
+                self.projects
+                    .session(t.id)
+                    .map(|s| (t.id, s.name.clone(), s.to_document()))
+            })
+            .collect();
+        if dirty_tabs.is_empty() {
+            self.last_portable_autosave = None;
+            return 0;
+        }
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.projects.current_mut().last_error =
+                Some(format!("Autosave failed: {err}"));
+            return 0;
+        }
+        let unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut saved = 0usize;
+        for (idx, (_id, name, doc)) in dirty_tabs.into_iter().enumerate() {
+            let stem = sanitize_autosave_stem(&name);
+            let file_name = if idx == 0 {
+                format!("{stem}_autosave_{unix_secs}.pyxross")
+            } else {
+                format!("{stem}_autosave_{unix_secs}_{idx}.pyxross")
+            };
+            let target = dir.join(file_name);
+            match save_document_file(&doc, &target) {
+                Ok(()) => {
+                    prune_portable_autosaves(&dir, &stem, MAX_PORTABLE_AUTOSAVES_PER_PROJECT);
+                    saved += 1;
+                }
+                Err(err) => {
+                    self.projects.current_mut().last_error =
+                        Some(format!("Autosave failed: {err}"));
+                }
+            }
+        }
+        self.last_portable_autosave = Some(now);
+        if saved > 0 {
+            self.show_status_toast(if saved == 1 {
+                "Autosaved to autosaves/."
+            } else {
+                "Autosaved open projects to autosaves/."
+            });
+        }
+        saved
+    }
+
+    fn tick_portable_autosave(&mut self, now: Instant) -> Option<Instant> {
+        let _ = self.portable_autosaves_dir.as_ref()?;
+        let any_dirty = self.projects.tabs().iter().any(|t| t.dirty);
+        if !any_dirty {
+            self.last_portable_autosave = None;
+            return None;
+        }
+        let last = match self.last_portable_autosave {
+            Some(t) => t,
+            None => {
+                self.last_portable_autosave = Some(now);
+                return Some(now + AUTOSAVE_INTERVAL);
+            }
+        };
+        if now.duration_since(last) >= AUTOSAVE_INTERVAL {
+            self.perform_portable_autosaves(now);
+            Some(now + AUTOSAVE_INTERVAL)
+        } else {
+            Some(last + AUTOSAVE_INTERVAL)
         }
     }
 
@@ -13225,6 +13547,7 @@ impl App {
         self.drain_keybindings_events();
         // Apply Editor Options panel events.
         self.drain_editor_options_events();
+        self.drain_mcp_server_panel_events();
         self.drain_credits_events();
         self.drain_img2pixel_events();
         self.drain_import_banner_events();
@@ -13236,6 +13559,8 @@ impl App {
         // dragged into the bar's band either).
         self.sync_banner_texture();
         self.top_bar.set_tabs(self.projects.tabs());
+        self.top_bar
+            .set_recent_projects(self.recent_projects.entries().to_vec());
         self.top_bar
             .set_edit_shortcuts(top_bar::EditMenuShortcuts::from_keymap(&self.keymap));
         self.top_bar.set_banner(
@@ -13388,17 +13713,19 @@ impl App {
         if self.projects.active_id().is_some() {
             self.tick_animation(dt);
         }
+        let now = Instant::now();
         if self.projects.active_id().is_some()
             && self.autosave_base.is_some()
             && should_autosave(
                 self.projects.current().is_dirty(),
                 self.projects.current_mut().last_autosave,
-                Instant::now(),
+                now,
                 AUTOSAVE_INTERVAL,
             )
         {
             self.perform_autosave();
         }
+        let _ = self.tick_portable_autosave(now);
         let mut full_output = ctx.run_ui(raw_input, |ui| {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
@@ -13685,6 +14012,8 @@ impl ApplicationHandler<AppEvent> for App {
         }
         self.update_title();
         self.autosave_base = dirs::config_dir().map(|d| d.join("pyxross"));
+        self.portable_autosaves_dir = resolve_program_autosaves_dir();
+        self.last_portable_autosave = None;
         if self.projects.active_id().is_some() {
             let recovery = self
                 .autosave_base
@@ -13826,6 +14155,11 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         }
         self.drain_mcp_requests();
+        let next_autosave = self.tick_portable_autosave(Instant::now());
+        event_loop.set_control_flow(match next_autosave {
+            Some(deadline) => ControlFlow::WaitUntil(deadline),
+            None => ControlFlow::Wait,
+        });
         self.native_host_retirement.advance();
         self.apply_deferred_workspace_actions();
         self.service_pending_native_hosts(event_loop);
@@ -15713,9 +16047,10 @@ mod tests {
         );
         assert_eq!(
             app.projects.current().undo.undo_len(),
-            undo_before,
-            "the marquee must not push a legacy cut+paste move command"
+            undo_before + 1,
+            "the marquee records a SelectionCommand (not a legacy cut+paste move)"
         );
+        assert_eq!(app.projects.current().undo.top_undo_name(), Some("Select"));
     }
 
     #[test]
@@ -16193,7 +16528,8 @@ mod tests {
         // test (its own gesture is covered by the double-click / Esc tests).
         app.transform_session_commit();
         assert!(app.projects.current_mut().transform.is_none());
-        assert_eq!(app.projects.current_mut().undo.undo_len(), 1);
+        // 1 SelectionCommand from marquee + 1 Transform commit = 2 undo steps.
+        assert_eq!(app.projects.current_mut().undo.undo_len(), 2);
         let buf = &app.projects.current_mut().layers.active_layer().buffer;
         assert_eq!(buf.get_pixel(4, 4), Some(Color::TRANSPARENT));
         assert_eq!(buf.get_pixel(6, 5), Some(RED));
@@ -16279,16 +16615,16 @@ mod tests {
             stroke_point: Some((7, 6)),
             ..Default::default()
         });
-        // The drag is still live (no release): the floating object is uncommitted.
+        // The drag is still live (no release): only the initial marquee selection is on the stack.
         assert!(app.projects.current_mut().transform.is_some());
-        assert_eq!(app.projects.current_mut().undo.undo_len(), 0);
+        assert_eq!(app.projects.current_mut().undo.undo_len(), 1);
 
         // When: the session is deselected, which commits it as one undo step.
         app.deselect();
 
-        // Then: exactly one undo step, source cut, copy pasted.
+        // Then: marquee selection + exactly one commit undo step = 2, source cut, copy pasted.
         assert!(app.projects.current_mut().transform.is_none());
-        assert_eq!(app.projects.current_mut().undo.undo_len(), 1);
+        assert_eq!(app.projects.current_mut().undo.undo_len(), 2);
         let buf = &app.projects.current_mut().layers.active_layer().buffer;
         assert_eq!(buf.get_pixel(4, 4), Some(Color::TRANSPARENT));
         assert_eq!(buf.get_pixel(6, 5), Some(RED));
@@ -16604,8 +16940,8 @@ mod tests {
         assert!(app.projects.current().transform.is_some());
         assert_eq!(
             app.projects.current().undo.undo_len(),
-            0,
-            "the paste session is not committed yet"
+            1,
+            "only the initial marquee selection is on the stack; paste is not committed yet"
         );
         app.transform_session_commit();
         let buf = &app.projects.current_mut().layers.active_layer().buffer;
@@ -16619,7 +16955,7 @@ mod tests {
             Some(RED),
             "the copy lands at the cursor"
         );
-        assert_eq!(app.projects.current_mut().undo.undo_len(), 1);
+        assert_eq!(app.projects.current_mut().undo.undo_len(), 2);
         app.undo_document();
         let buf = &app.projects.current_mut().layers.active_layer().buffer;
         assert_eq!(buf.get_pixel(2, 2), Some(RED));
@@ -16685,7 +17021,7 @@ mod tests {
         let buf = &app.projects.current_mut().layers.active_layer().buffer;
         assert_eq!(buf.get_pixel(2, 2), Some(Color::TRANSPARENT));
         assert!(app.projects.current_mut().selection.is_none());
-        assert_eq!(app.projects.current_mut().undo.undo_len(), 1);
+        assert_eq!(app.projects.current_mut().undo.undo_len(), 2);
         app.undo_document();
         let buf = &app.projects.current_mut().layers.active_layer().buffer;
         assert_eq!(buf.get_pixel(2, 2), Some(RED));
@@ -16718,8 +17054,8 @@ mod tests {
         );
         assert_eq!(
             app.projects.current().undo.undo_len(),
-            1,
-            "one gesture must land as exactly one undo step"
+            2,
+            "marquee selection + one delete gesture must land as 2 undo steps"
         );
     }
 
@@ -17191,7 +17527,11 @@ mod tests {
         assert!(!sel.contains(3, 3), "the pressed pixel is subtracted");
         assert!(sel.contains(0, 0), "the rest of the selection stays put");
         assert_eq!(sel.rect(), Rect2i::new(0, 0, 4, 4), "it did not move");
-        assert_eq!(app.projects.current().undo.undo_len(), undo_before);
+        assert_eq!(
+            app.projects.current().undo.undo_len(),
+            undo_before + 1,
+            "subtracting from the selection records a SelectionCommand without moving pixels"
+        );
         let buf = &app.projects.current().layers.active_layer().buffer;
         assert_eq!(
             buf.get_pixel(3, 3),
@@ -18225,8 +18565,8 @@ mod tests {
         assert_eq!(sel.pixel_count(), 2, "the same two pixels stay selected");
         assert_eq!(
             app.projects.current().undo.undo_len(),
-            1,
-            "one gesture, one undo step"
+            2,
+            "marquee selection + one flip gesture = 2 undo steps"
         );
     }
 
@@ -18342,8 +18682,8 @@ mod tests {
         assert_eq!(sel.pixel_count(), 8, "the same eight pixels stay selected");
         assert_eq!(
             app.projects.current().undo.undo_len(),
-            1,
-            "one gesture, one undo step"
+            2,
+            "marquee selection + one rotate gesture = 2 undo steps"
         );
         assert_eq!(
             app.projects.current().undo.top_undo_name(),
@@ -21260,6 +21600,103 @@ mod tests {
     }
 
     #[test]
+    fn undo_preserves_selection_across_pixel_edits_and_undoes_selection_at_its_turn() {
+        let mut app = App::default();
+        let expected_rect = Rect2i::new(2, 2, 4, 4);
+        marquee(&mut app, (2, 2), (5, 5));
+        assert_eq!(
+            app.projects.current().selection.as_ref().map(Selection::rect),
+            Some(expected_rect)
+        );
+
+        // Paint two distinct strokes inside the active selection.
+        app.apply_toolbar_events(vec![ToolbarEvent::ToolSelected(Tool::Pencil)]);
+        app.apply_toolbar_events(vec![ToolbarEvent::ColorChanged(RED)]);
+        app.handle_interactions(CanvasInteractions {
+            stroke_started: true,
+            stroke_point: Some((3, 3)),
+            stroke_ended: true,
+            ..Default::default()
+        });
+        app.apply_toolbar_events(vec![ToolbarEvent::ColorChanged(BLUE)]);
+        app.handle_interactions(CanvasInteractions {
+            stroke_started: true,
+            stroke_point: Some((4, 4)),
+            stroke_ended: true,
+            ..Default::default()
+        });
+        assert_eq!(app.projects.current().undo.undo_len(), 3);
+
+        // 1st Undo: reverts 2nd stroke, MUST preserve selection!
+        app.undo_document();
+        assert_eq!(
+            app.projects.current().selection.as_ref().map(Selection::rect),
+            Some(expected_rect),
+            "first undo of a pixel edit must NOT drop the active selection"
+        );
+        assert_eq!(
+            app.projects.current().layers.active_layer().buffer.get_pixel(4, 4),
+            Some(Color::TRANSPARENT)
+        );
+        assert_eq!(
+            app.projects.current().layers.active_layer().buffer.get_pixel(3, 3),
+            Some(RED)
+        );
+
+        // 2nd Undo: reverts 1st stroke, MUST still preserve selection!
+        app.undo_document();
+        assert_eq!(
+            app.projects.current().selection.as_ref().map(Selection::rect),
+            Some(expected_rect),
+            "second undo of a pixel edit must still preserve the active selection"
+        );
+        assert_eq!(
+            app.projects.current().layers.active_layer().buffer.get_pixel(3, 3),
+            Some(Color::TRANSPARENT)
+        );
+
+        // 3rd Undo: reaches the SelectionCommand itself and removes selection.
+        app.undo_document();
+        assert!(
+            app.projects.current().selection.is_none(),
+            "undoing the selection step itself restores None"
+        );
+
+        // Redo restores the selection first, then restores stroke 1 while keeping selection.
+        app.redo_document();
+        assert_eq!(
+            app.projects.current().selection.as_ref().map(Selection::rect),
+            Some(expected_rect),
+            "redo must restore the selection"
+        );
+        app.redo_document();
+        assert_eq!(
+            app.projects.current().selection.as_ref().map(Selection::rect),
+            Some(expected_rect)
+        );
+        assert_eq!(
+            app.projects.current().layers.active_layer().buffer.get_pixel(3, 3),
+            Some(RED)
+        );
+    }
+
+    #[test]
+    fn deselect_is_undoable_and_restores_selection() {
+        let mut app = App::default();
+        marquee(&mut app, (2, 2), (5, 5));
+        let expected_rect = Rect2i::new(2, 2, 4, 4);
+        app.deselect();
+        assert!(app.projects.current().selection.is_none());
+
+        app.undo_document();
+        assert_eq!(
+            app.projects.current().selection.as_ref().map(Selection::rect),
+            Some(expected_rect),
+            "undoing deselect must restore the previous selection"
+        );
+    }
+
+    #[test]
     fn toolbar_brush_size_sanitized() {
         let mut app = App::default();
         app.apply_toolbar_events(vec![ToolbarEvent::BrushSizeChanged(100)]);
@@ -21929,7 +22366,7 @@ mod tests {
         app.transform_session_commit();
 
         assert!(app.projects.current_mut().transform.is_none());
-        assert_eq!(app.projects.current_mut().undo.undo_len(), 1);
+        assert_eq!(app.projects.current_mut().undo.undo_len(), 2);
         let buf = &app.projects.current_mut().layers.active_layer().buffer;
         // Source rect cut away.
         for y in 4..=5 {
@@ -22729,7 +23166,7 @@ mod tests {
             app.projects.current().transform.is_none(),
             "Enter must commit the keyboard-moved transform"
         );
-        assert_eq!(app.projects.current().undo.undo_len(), 1);
+        assert_eq!(app.projects.current().undo.undo_len(), 2);
         assert_eq!(
             app.projects
                 .current()
@@ -22748,7 +23185,7 @@ mod tests {
             app.projects.current().transform.is_none(),
             "Esc must cancel the keyboard-moved transform"
         );
-        assert_eq!(app.projects.current().undo.undo_len(), 0);
+        assert_eq!(app.projects.current().undo.undo_len(), 1);
         assert_eq!(
             app.projects
                 .current()
@@ -24999,7 +25436,7 @@ mod tests {
         }
         app.transform_session_commit();
 
-        assert_eq!(app.projects.current_mut().undo.undo_len(), 1);
+        assert_eq!(app.projects.current_mut().undo.undo_len(), 2);
         let buf = &app.projects.current_mut().layers.active_layer().buffer;
         assert_eq!(buf.get_pixel(4, 4), Some(BLUE));
         assert_eq!(buf.get_pixel(5, 4), Some(RED));
@@ -25029,7 +25466,7 @@ mod tests {
         }
         app.transform_session_commit();
 
-        assert_eq!(app.projects.current_mut().undo.undo_len(), 1);
+        assert_eq!(app.projects.current_mut().undo.undo_len(), 2);
         let buf = &app.projects.current_mut().layers.active_layer().buffer;
         assert_eq!(buf.get_pixel(4, 4), Some(BLUE));
         assert_eq!(buf.get_pixel(4, 5), Some(RED));
@@ -25062,8 +25499,8 @@ mod tests {
         }
         app.transform_session_commit();
 
-        // Identity re-paste: no undo entry pushed.
-        assert_eq!(app.projects.current_mut().undo.undo_len(), 0);
+        // Identity re-paste: no extra undo entry pushed beyond the initial marquee selection.
+        assert_eq!(app.projects.current_mut().undo.undo_len(), 1);
         let buf = &app.projects.current_mut().layers.active_layer().buffer;
         assert_eq!(buf.get_pixel(4, 4), Some(RED));
         assert_eq!(buf.get_pixel(5, 4), Some(BLUE));
@@ -25821,8 +26258,47 @@ mod tests {
     fn default_app_has_no_autosave_state() {
         let app = App::default();
         assert!(app.autosave_base.is_none());
+        assert!(app.portable_autosaves_dir.is_none());
+        assert!(app.last_portable_autosave.is_none());
         assert!(app.projects.current().last_autosave.is_none());
         assert!(app.projects.current().recovery.is_none());
+    }
+
+    #[test]
+    fn portable_autosave_fires_after_five_minutes_and_keeps_dirty() {
+        let mut app = App::default();
+        let dir = TempDir::new("portable_autosaves");
+        app.portable_autosaves_dir = Some(dir.path().to_path_buf());
+        seed_red_rect(&mut app, Rect2i::new(0, 0, 4, 4));
+        app.projects.current_mut().name = "Hero Knight".to_string();
+        app.projects.current_mut().mark_dirty();
+        let recent_before = app.recent_projects.clone();
+
+        let t0 = Instant::now();
+        // First tick starts the 5-minute countdown without writing immediately.
+        let deadline = app.tick_portable_autosave(t0);
+        assert_eq!(deadline, Some(t0 + AUTOSAVE_INTERVAL));
+        assert!(!dir.path().exists());
+
+        // Before 5 minutes: still no file written.
+        let _ = app.tick_portable_autosave(t0 + AUTOSAVE_INTERVAL - Duration::from_secs(1));
+        assert!(!dir.path().exists());
+
+        // At 5 minutes: writes a valid .pyxross archive inside autosaves/.
+        let _ = app.tick_portable_autosave(t0 + AUTOSAVE_INTERVAL);
+        let files: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert!(files[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("Hero_Knight_autosave_"));
+        assert_eq!(load_document(&files[0]).unwrap(), app.app_to_document());
+        assert!(app.projects.current().is_dirty());
+        assert_eq!(app.recent_projects, recent_before);
     }
 
     #[test]
@@ -29266,6 +29742,7 @@ mod tests {
         let mut app = App::default();
         app.apply_toolbar_events(vec![ToolbarEvent::ColorChanged(RED)]);
         marquee(&mut app, (4, 4), (7, 7));
+        let undo_before = app.projects.current().undo.undo_len();
 
         app.apply_fill((20, 20));
 
@@ -29275,7 +29752,7 @@ mod tests {
         );
         assert_eq!(
             app.projects.current().undo.undo_len(),
-            0,
+            undo_before,
             "a no-op fill pushes no undo step"
         );
     }
@@ -33845,8 +34322,8 @@ mod tests {
         );
         assert_eq!(
             app.projects.current().undo.undo_len(),
-            0,
-            "the lift itself pushes no undo entry"
+            1,
+            "the lift itself pushes no undo entry beyond the initial marquee selection"
         );
         assert!(
             !app.projects
@@ -33900,7 +34377,7 @@ mod tests {
             app.projects.current().transform.is_none(),
             "a double-click on empty space commits the session"
         );
-        assert_eq!(app.projects.current().undo.undo_len(), 1);
+        assert_eq!(app.projects.current().undo.undo_len(), 2);
         let buffer = &app.projects.current().layers.active_layer().buffer;
         assert_eq!(buffer.get_pixel(6, 5), Some(RED), "moved pixel (6,5)");
         assert_eq!(buffer.get_pixel(7, 6), Some(RED), "moved pixel (7,6)");
@@ -33925,8 +34402,8 @@ mod tests {
         );
         assert_eq!(
             app.projects.current().undo.undo_len(),
-            0,
-            "no commit, no undo step"
+            1,
+            "no commit, no extra undo step beyond marquee selection"
         );
     }
 
@@ -33946,8 +34423,8 @@ mod tests {
         );
         assert_eq!(
             app.projects.current().undo.undo_len(),
-            0,
-            "a cancelled transform pushes no undo step"
+            1,
+            "a cancelled transform pushes no extra undo step beyond marquee selection"
         );
         let buffer = &app.projects.current().layers.active_layer().buffer;
         // Source pixels are still RED at the original spot (nothing was cut).
@@ -34000,8 +34477,8 @@ mod tests {
         );
         assert_eq!(
             app.projects.current().undo.undo_len(),
-            1,
-            "an Enter commit is exactly one undo step"
+            2,
+            "marquee selection + Enter commit = 2 undo steps"
         );
         assert_eq!(
             app.projects
@@ -34023,8 +34500,8 @@ mod tests {
         );
         assert_eq!(
             app.projects.current().undo.undo_len(),
-            0,
-            "a cancelled transform pushes no undo step"
+            1,
+            "a cancelled transform pushes no extra undo step beyond marquee selection"
         );
         let buffer = &app.projects.current().layers.active_layer().buffer;
         for y in 4..=5 {
@@ -34133,8 +34610,8 @@ mod tests {
         );
         assert_eq!(
             app.projects.current().undo.undo_len(),
-            0,
-            "clearing a selection pushes no undo step"
+            1,
+            "Esc clear does not add a transform step beyond the marquee selection"
         );
         assert_eq!(
             app.projects
@@ -34200,8 +34677,8 @@ mod tests {
         }
         assert_eq!(
             app.projects.current().undo.undo_len(),
-            0,
-            "the lift itself pushes no undo entry"
+            1,
+            "the lift itself pushes no undo entry beyond the initial marquee selection"
         );
         let t = app
             .projects
@@ -34235,7 +34712,7 @@ mod tests {
         send_key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
 
         assert!(app.projects.current().transform.is_none());
-        assert_eq!(app.projects.current().undo.undo_len(), 0);
+        assert_eq!(app.projects.current().undo.undo_len(), 1);
         let buf = &app.projects.current().layers.active_layer().buffer;
         for y in 4..=5 {
             for x in 4..=5 {
@@ -34342,7 +34819,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(app.projects.current().undo.undo_len(), 0);
+        assert_eq!(app.projects.current().undo.undo_len(), 1);
 
         app.redo_document();
         let buf = &app.projects.current().layers.active_layer().buffer;

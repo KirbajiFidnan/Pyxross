@@ -97,6 +97,9 @@ pub enum MenuAction {
     SaveProject,
     SaveProjectAs,
     OpenProject,
+    RecentProjects,
+    OpenRecent(usize),
+    ClearRecentProjects,
     ImportImages,
     ImportGif,
     ImportPyxel,
@@ -124,6 +127,7 @@ pub enum MenuAction {
     Style,
     KeyBindings,
     EditorOptions,
+    McpServer,
     Credits,
 }
 
@@ -166,11 +170,12 @@ pub struct MenuDef {
     pub items: &'static [MenuItem],
 }
 
-static FILE_ITEMS: [MenuItem; 14] = [
+static FILE_ITEMS: [MenuItem; 15] = [
     grouped_item("Document", "New Project...", MenuAction::NewProject),
     item("Save Project", MenuAction::SaveProject),
     item("Save Project As...", MenuAction::SaveProjectAs),
     item("Open Project...", MenuAction::OpenProject),
+    item("Recent Projects ▸", MenuAction::RecentProjects),
     grouped_item("Import", "Import Images...", MenuAction::ImportImages),
     item("Import GIF...", MenuAction::ImportGif),
     item("Import Pyxel...", MenuAction::ImportPyxel),
@@ -236,10 +241,11 @@ static PALETTE_ITEMS: [MenuItem; 7] = [
     ),
 ];
 
-static OPTIONS_ITEMS: [MenuItem; 4] = [
+static OPTIONS_ITEMS: [MenuItem; 5] = [
     grouped_item("Preferences", "Style...", MenuAction::Style),
     item("Key Bindings...", MenuAction::KeyBindings),
     item("Editor Options...", MenuAction::EditorOptions),
+    grouped_item("Integration", "MCP Server...", MenuAction::McpServer),
     grouped_item("About", "Credits", MenuAction::Credits),
 ];
 
@@ -561,6 +567,10 @@ pub struct TopBarHost {
     /// Whether a project document is currently open (gates document-dependent
     /// menu items).
     has_active_project: bool,
+    /// Recently opened/saved project paths rendered inside File -> Recent Projects.
+    recent_projects: Vec<std::path::PathBuf>,
+    /// Whether the File -> Recent Projects cascade submenu is currently visible.
+    recent_submenu_open: bool,
 }
 
 impl TopBarHost {
@@ -592,6 +602,10 @@ impl TopBarHost {
 
     pub fn set_banner(&mut self, banner: Option<(egui::TextureId, [u32; 2])>) {
         self.banner = banner;
+    }
+
+    pub fn set_recent_projects(&mut self, recent: Vec<std::path::PathBuf>) {
+        self.recent_projects = recent;
     }
 
     fn item_label_and_shortcut(&self, item: MenuItem) -> (&'static str, Option<&str>) {
@@ -764,9 +778,11 @@ impl TopBarHost {
 
         let text_color = ui.visuals().text_color();
 
-        // Close the open dropdown when a press lands outside its title and
-        // panel (raw pointer input, so it is independent of egui widget
-        // resolution order). Done BEFORE the title/item clicks are processed.
+        if self.open_menu != Some(0) {
+            self.recent_submenu_open = false;
+        }
+        // Close the open dropdown when a press lands outside its title, panel,
+        // and any active cascade submenu.
         if let Some(open) = self.open_menu {
             if ui.input(|i| i.pointer.any_pressed()) {
                 if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
@@ -775,8 +791,14 @@ impl TopBarHost {
                         .any(|(_, rect)| rect.contains(pos));
                     let on_dropdown =
                         menu_dropdown_rect(layout, open).is_some_and(|rect| rect.contains(pos));
-                    if !on_title && !on_dropdown {
+                    let on_submenu = open == 0
+                        && self.recent_submenu_open
+                        && self
+                            .recent_submenu_rect(layout)
+                            .is_some_and(|rect| rect.contains(pos));
+                    if !on_title && !on_dropdown && !on_submenu {
                         self.open_menu = None;
+                        self.recent_submenu_open = false;
                     }
                 }
             }
@@ -902,6 +924,31 @@ impl TopBarHost {
         self.paint_dropdown(ui, layout, colors);
     }
 
+    /// Compute the cascade submenu rectangle for `File -> Recent Projects ▸`.
+    fn recent_submenu_rect(&self, layout: &TopBarLayout) -> Option<Rect> {
+        let dropdown = menu_dropdown_rect(layout, 0)?;
+        let anchor = menu_item_rects(layout, 0)
+            .into_iter()
+            .find(|(item, _)| item.action == MenuAction::RecentProjects)
+            .map(|(_, rect)| rect)?;
+        let row_count = if self.recent_projects.is_empty() {
+            1
+        } else {
+            self.recent_projects.len() + 1 // entries + Clear Recent Projects
+        };
+        let extra_sep = if self.recent_projects.is_empty() {
+            0.0
+        } else {
+            MENU_SEPARATOR_HEIGHT
+        };
+        let height = MENU_DROPDOWN_PAD * 2.0 + row_count as f32 * MENU_ITEM_HEIGHT + extra_sep;
+        let width = MENU_DROPDOWN_WIDTH;
+        let top = (anchor.top() - MENU_DROPDOWN_PAD)
+            .min((layout.body_rect.bottom() - height - 4.0).max(layout.menu_rect.bottom() + 1.0));
+        let left = dropdown.right() + 2.0;
+        Some(Rect::from_min_size(pos2(left, top), vec2(width, height)))
+    }
+
     /// Paint the currently open menu dropdown (if any) and handle its items.
     fn paint_dropdown(&mut self, ui: &mut egui::Ui, layout: &TopBarLayout, colors: &ThemeColors) {
         let Some(index) = self.open_menu else {
@@ -986,8 +1033,17 @@ impl TopBarHost {
                         weak_color,
                     );
                 }
-                if response.clicked() {
-                    chosen = Some(row.item.action);
+                if index == 0 && row.item.action == MenuAction::RecentProjects {
+                    if response.hovered() || response.clicked() {
+                        self.recent_submenu_open = true;
+                    }
+                } else {
+                    if index == 0 && response.hovered() {
+                        self.recent_submenu_open = false;
+                    }
+                    if response.clicked() {
+                        chosen = Some(row.item.action);
+                    }
                 }
             } else {
                 painter.rect_filled(rect, 2.0, colors.disabled_row_scrim32());
@@ -1010,9 +1066,104 @@ impl TopBarHost {
                 }
             }
         }
+        if index == 0 && self.recent_submenu_open {
+            if let Some(sub_rect) = self.recent_submenu_rect(layout) {
+                painter.rect_filled(sub_rect, 3.0, colors.panel_header_bg32());
+                painter.rect_stroke(
+                    sub_rect,
+                    3.0,
+                    Stroke::new(1.0, colors.panel_border32()),
+                    StrokeKind::Inside,
+                );
+                let row_left = sub_rect.left() + MENU_DROPDOWN_PAD;
+                let row_right = sub_rect.right() - MENU_DROPDOWN_PAD;
+                let mut y = sub_rect.top() + MENU_DROPDOWN_PAD;
+                if self.recent_projects.is_empty() {
+                    let empty_rect = Rect::from_min_max(
+                        pos2(row_left, y),
+                        pos2(row_right, y + MENU_ITEM_HEIGHT),
+                    );
+                    painter.text(
+                        pos2(empty_rect.left() + MENU_ITEM_TEXT_INSET, empty_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        "(No recent projects)",
+                        FontId::proportional(12.0),
+                        weak_color,
+                    );
+                } else {
+                    for (i, path) in self.recent_projects.iter().enumerate() {
+                        let rect = Rect::from_min_max(
+                            pos2(row_left, y),
+                            pos2(row_right, y + MENU_ITEM_HEIGHT),
+                        );
+                        let resp = ui
+                            .interact(
+                                rect,
+                                Id::new(("top-bar-recent-item", i)),
+                                Sense::click(),
+                            )
+                            .on_hover_text(path.to_string_lossy().into_owned());
+                        if resp.hovered() {
+                            painter.rect_filled(rect, 2.0, colors.selection_bg_fill32());
+                        }
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                        let label = if name.chars().count() > 28 {
+                            let truncated: String = name.chars().take(27).collect();
+                            format!("{truncated}…")
+                        } else {
+                            name
+                        };
+                        painter.text(
+                            pos2(rect.left() + MENU_ITEM_TEXT_INSET, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            FontId::proportional(12.0),
+                            text_color,
+                        );
+                        if resp.clicked() {
+                            chosen = Some(MenuAction::OpenRecent(i));
+                        }
+                        y += MENU_ITEM_HEIGHT;
+                    }
+                    let sep_y = y + MENU_SEPARATOR_HEIGHT * 0.5;
+                    painter.hline(
+                        row_left..=row_right,
+                        sep_y,
+                        Stroke::new(1.0, colors.panel_border32()),
+                    );
+                    y += MENU_SEPARATOR_HEIGHT;
+                    let clear_rect = Rect::from_min_max(
+                        pos2(row_left, y),
+                        pos2(row_right, y + MENU_ITEM_HEIGHT),
+                    );
+                    let clear_resp = ui.interact(
+                        clear_rect,
+                        Id::new("top-bar-recent-clear"),
+                        Sense::click(),
+                    );
+                    if clear_resp.hovered() {
+                        painter.rect_filled(clear_rect, 2.0, colors.selection_bg_fill32());
+                    }
+                    painter.text(
+                        pos2(clear_rect.left() + MENU_ITEM_TEXT_INSET, clear_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        "Clear Recent Projects",
+                        FontId::proportional(12.0),
+                        weak_color,
+                    );
+                    if clear_resp.clicked() {
+                        chosen = Some(MenuAction::ClearRecentProjects);
+                    }
+                }
+            }
+        }
         if let Some(action) = chosen {
             self.events.push(TopBarEvent::MenuAction(action));
             self.open_menu = None;
+            self.recent_submenu_open = false;
         }
     }
 
@@ -1260,6 +1411,9 @@ pub fn menu_action_requires_project(action: MenuAction) -> bool {
         action,
         MenuAction::NewProject
             | MenuAction::OpenProject
+            | MenuAction::RecentProjects
+            | MenuAction::OpenRecent(_)
+            | MenuAction::ClearRecentProjects
             | MenuAction::ImportImages
             | MenuAction::ImportGif
             | MenuAction::ImportPyxel
@@ -1268,6 +1422,7 @@ pub fn menu_action_requires_project(action: MenuAction) -> bool {
             | MenuAction::Style
             | MenuAction::KeyBindings
             | MenuAction::EditorOptions
+            | MenuAction::McpServer
             | MenuAction::Credits
     )
 }
@@ -1450,17 +1605,18 @@ mod tests {
             Some("Document"),
             "the File dropdown starts with the 'Document' group"
         );
-        assert_eq!(menus[0].items.len(), 14);
+        assert_eq!(menus[0].items.len(), 15);
         assert_eq!(menus[1].items.len(), 12);
         assert_eq!(menus[2].items.len(), 1);
         assert_eq!(menus[2].items[0].label, "Resize Canvas...");
         assert_eq!(menus[3].items.len(), 7);
         assert_eq!(menus[3].items[0].label, "Ross (32)");
-        assert_eq!(menus[4].items.len(), 4);
+        assert_eq!(menus[4].items.len(), 5);
         assert_eq!(menus[4].items[0].label, "Style...");
         assert_eq!(menus[4].items[1].label, "Key Bindings...");
         assert_eq!(menus[4].items[2].label, "Editor Options...");
-        assert_eq!(menus[4].items[3].label, "Credits");
+        assert_eq!(menus[4].items[3].label, "MCP Server...");
+        assert_eq!(menus[4].items[4].label, "Credits");
     }
 
     #[test]
@@ -1476,6 +1632,7 @@ mod tests {
             MenuAction::SaveProject,
             MenuAction::SaveProjectAs,
             MenuAction::OpenProject,
+            MenuAction::RecentProjects,
             MenuAction::ImportImages,
             MenuAction::ImportGif,
             MenuAction::ImportPyxel,
@@ -1488,11 +1645,16 @@ mod tests {
             MenuAction::ExportSelected,
         ];
         let items = menu_item_rects(&layout, 0);
-        assert_eq!(items.len(), 14);
+        assert_eq!(items.len(), 15);
         for (i, (item, rect)) in items.iter().enumerate() {
             // Open File, then click this item.
             click_host(&ctx, &mut host, &layout, &colors, file_title);
             click_host(&ctx, &mut host, &layout, &colors, rect.center());
+            if expected[i] == MenuAction::RecentProjects {
+                assert!(host.recent_submenu_open, "clicking Recent Projects opens submenu");
+                click_host(&ctx, &mut host, &layout, &colors, egui::pos2(500.0, 500.0));
+                continue;
+            }
             let events = host.drain_events();
             assert!(
                 events.contains(&TopBarEvent::MenuAction(expected[i])),
@@ -1567,11 +1729,12 @@ mod tests {
         let mut host = TopBarHost::new();
         let options_title = menu_title_rects(&layout)[4].1.center();
         let items = menu_item_rects(&layout, 4);
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
         assert_eq!(items[0].0.label, "Style...");
         assert_eq!(items[1].0.label, "Key Bindings...");
         assert_eq!(items[2].0.label, "Editor Options...");
-        assert_eq!(items[3].0.label, "Credits");
+        assert_eq!(items[3].0.label, "MCP Server...");
+        assert_eq!(items[4].0.label, "Credits");
 
         click_host(&ctx, &mut host, &layout, &colors, options_title);
         click_host(&ctx, &mut host, &layout, &colors, items[0].1.center());
@@ -1585,6 +1748,42 @@ mod tests {
         assert_eq!(
             host.drain_events(),
             vec![TopBarEvent::MenuAction(MenuAction::KeyBindings)]
+        );
+
+        click_host(&ctx, &mut host, &layout, &colors, options_title);
+        click_host(&ctx, &mut host, &layout, &colors, items[3].1.center());
+        assert_eq!(
+            host.drain_events(),
+            vec![TopBarEvent::MenuAction(MenuAction::McpServer)]
+        );
+    }
+
+    #[test]
+    fn recent_projects_submenu_opens_and_emits_open_recent() {
+        let ctx = egui::Context::default();
+        let colors = crate::ui::theme::Theme::default_dark().colors;
+        let layout = split_frame(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)));
+        let mut host = TopBarHost::new();
+        host.set_recent_projects(vec![std::path::PathBuf::from("/tmp/hero.pyxross")]);
+
+        let file_title = menu_title_rects(&layout)[0].1.center();
+        let recent_item = menu_item_rects(&layout, 0)
+            .into_iter()
+            .find(|(item, _)| item.action == MenuAction::RecentProjects)
+            .expect("Recent Projects menu item");
+
+        click_host(&ctx, &mut host, &layout, &colors, file_title);
+        click_host(&ctx, &mut host, &layout, &colors, recent_item.1.center());
+        assert!(host.recent_submenu_open);
+        let sub_rect = host.recent_submenu_rect(&layout).expect("submenu rect");
+        let first_row = pos2(
+            sub_rect.center().x,
+            sub_rect.top() + MENU_DROPDOWN_PAD + MENU_ITEM_HEIGHT * 0.5,
+        );
+        click_host(&ctx, &mut host, &layout, &colors, first_row);
+        assert_eq!(
+            host.drain_events(),
+            vec![TopBarEvent::MenuAction(MenuAction::OpenRecent(0))]
         );
     }
 

@@ -6,6 +6,7 @@
 pub mod anim;
 pub mod archive;
 pub mod aseprite;
+pub mod assist;
 pub mod brush;
 pub mod buffer;
 pub mod camera;

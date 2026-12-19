@@ -2,6 +2,28 @@
 
 All notable changes to **Pyxross Workshop** are documented in this file.
 
+## [0.9.7] - 2026-12-20
+
+### Added
+- **Pure-Rust Algorithmic Pixel-Art Engine (`src/core/assist/`) & 10 New MCP Tools:**
+  - `palette_synthesize_ramp`: OKLab perceptual color matching, hue-shifted dark-to-light ramp synthesis, and canvas ramp extraction.
+  - `canvas_perceive`: 4/8-connected component analysis with adjacency graph and `is_enclosed` interior detail detection, Zhang-Suen skeleton/constriction extraction, and layer-fit overhang/gap auditing.
+  - `canvas_diagnostic_snapshot`: zoomed PNG snapshots with embedded 3×5 bitmap coordinate rulers, pixel grid, component bounding boxes, and lint defect overlays.
+  - `canvas_lint` & `canvas_autofix`: detects exterior orphans, isolated interior detail pixels, pinholes, L-corner doubles, contour jaggies, banding runs, pillow-shading correlation, palette leaks, low-contrast pairs, and border clipping, with safe deterministic auto-fixing that preserves interior single-pixel details.
+  - `draw_construct`: pixel-perfect Catmull-Rom curves/fills, tapered capsules and limb chains, 2D SDF booleans (`union`, `smooth_union`, `subtract`, `intersect`), inverse-trigonometric cylindrical surface wrapping, and foreshortened symmetry under `alpha_lock`, `palette_lock`, and clip masks.
+  - `draw_auto_outline` & `draw_auto_shade`: outside/inside 1px outlines, directional selective outlining (`selout`), inter-layer articulation seams, non-pillow 2.5D normal profiles (`cylinder_v`, `cylinder_h`, `dome`, `flat_bevel`, `drape`), inter-layer ambient occlusion, material shaders (`matte`, `metal`, `cloth`, `rough_cluster`), and ordered dithering.
+  - `edit_component_or_warp`: surgical single-component move/erase/recolor/RotSprite-rotation and palette-pure inverse-mapped piecewise anchor warping.
+  - `compile_sprite`: declarative 5-pass multi-layer JSON sprite compiler executing in a single atomic Undo/Redo step (`CompositeCommand` + `LayerAddCommand` + `DeltaRecorder`).
+- **Dedicated MCP Server Panel (`Options → MCP Server...`):** moved embedded MCP server controls out of **Editor Options** into a standalone resizable floating panel with status indicator dot, Start/Stop toggle, port selector, endpoint URL, client JSON snippet, one-click Copy JSON / Copy URL actions, and live tool/call counters.
+- **5-Minute Portable Autosaves (`<program_dir>/autosaves/`):** automatically writes `.pyxross` archive backups for every modified open tab every 5 minutes into an `autosaves/` folder beside the executable (or AppImage), retaining the latest 10 backups per project without clearing `dirty`, altering the project path, or polluting Recent Projects.
+- **Recent Projects Submenu (`File → Recent Projects ▸`):** tracks up to 8 recently opened or saved projects in a persistent MRU list with a right-opening cascade submenu, full-path hover tooltips, missing-file cleanup, and a Clear Recent Projects action.
+- **Selection Undo/Redo History:** selection changes (`Select`, `Select All`, `Invert Selection`, `Deselect`) are now recorded as `SelectionCommand` entries on the Undo/Redo stack, so normal pixel or layer undo/redo steps preserve the active selection instead of clearing it.
+- **Live Selection Dimension Badge:** displays a theme-linked `W:… H:…` readout (`panel_bg` fill, `panel_border` stroke) beside the bottom-right of the cursor while dragging a live marquee, lasso, or region-cell selection.
+
+### Changed
+- **Editor Options Panel:** streamlined to Transform Controls after moving MCP server management to its dedicated panel (keeping existing `editor_options.json` fields for backwards compatibility).
+- **Documentation & Repository Hygiene:** refreshed `README.md` with a clean, emoji-free layout covering features through v0.9.7, updated `docs/MCP.md`, and ignored local `/autosaves` and `/.agents` directories in `.gitignore`.
+
 ## [0.9.6] - 2026-12-08
 
 ### Added

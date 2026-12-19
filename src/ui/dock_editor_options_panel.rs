@@ -11,7 +11,7 @@ use std::rc::Rc;
 use egui::vec2;
 use serde::{Deserialize, Serialize};
 
-use crate::mcp::{client_config_snippet, DEFAULT_MCP_PORT};
+use crate::mcp::DEFAULT_MCP_PORT;
 use crate::ui::panel_dock::nest::{Component, NestContent, NestMode, NestView};
 use crate::ui::panel_dock::{
     ButtonStyle, PanelChrome, PanelContent, PanelId, PanelMetadata, PanelPlacement, PanelSpec,
@@ -21,7 +21,7 @@ use crate::ui::panel_dock::{
 pub const EDITOR_OPTIONS_PANEL_ID: u64 = 219;
 
 const EDITOR_OPTIONS_TITLE: &str = "Editor Options";
-const EDITOR_OPTIONS_MIN_SIZE: egui::Vec2 = vec2(380.0, 290.0);
+const EDITOR_OPTIONS_MIN_SIZE: egui::Vec2 = vec2(360.0, 150.0);
 
 fn default_mcp_port() -> u16 {
     DEFAULT_MCP_PORT
@@ -123,7 +123,6 @@ impl EditorOptionsHost {
 
 struct EditorOptionsComponent {
     host: EditorOptionsHost,
-    copied_notice: bool,
 }
 
 impl Component for EditorOptionsComponent {
@@ -138,58 +137,6 @@ impl Component for EditorOptionsComponent {
             "Use W / A / S / D to move active transform",
         );
         ui.weak("When disabled, only Arrow keys nudge an active transform.");
-
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        ui.strong("Embedded MCP Server (AI Automation)");
-        ui.add_space(4.0);
-        ui.checkbox(
-            &mut opts.mcp_enabled,
-            "Enable embedded MCP server (persists across restarts)",
-        );
-        ui.horizontal(|ui| {
-            ui.label("Local port:");
-            let mut port_val = opts.mcp_port;
-            ui.add(
-                egui::DragValue::new(&mut port_val)
-                    .range(1024..=65535)
-                    .speed(1),
-            );
-            opts.mcp_port = port_val;
-        });
-
-        let status = self.host.mcp_status.borrow().clone();
-        if status.running {
-            ui.label(format!(
-                "Status: Running on http://127.0.0.1:{}/mcp ({} calls)",
-                status.port, status.requests_served
-            ));
-        } else if let Some(err) = &status.last_error {
-            ui.label(format!("Status: Error — {err}"));
-        } else {
-            ui.weak("Status: Stopped (localhost-only when enabled)");
-        }
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if chrome
-                .button(ui, "Copy MCP Config JSON", ButtonStyle::plain())
-                .clicked()
-            {
-                let active_port = if status.running {
-                    status.port
-                } else {
-                    opts.mcp_port
-                };
-                ui.ctx().copy_text(client_config_snippet(active_port));
-                self.copied_notice = true;
-            }
-            if self.copied_notice {
-                ui.weak("Copied!");
-            }
-        });
 
         if opts != before {
             *self.host.options.borrow_mut() = opts.clone();
@@ -223,7 +170,6 @@ pub fn editor_options_panel_spec(
     let mut nest = NestContent::new(NestMode::Static);
     nest.push(EditorOptionsComponent {
         host: host.clone(),
-        copied_notice: false,
     });
     PanelSpec {
         id: PanelId::new(EDITOR_OPTIONS_PANEL_ID),

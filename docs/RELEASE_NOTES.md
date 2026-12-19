@@ -1,32 +1,36 @@
-# Pyxross Workshop v0.9.6 Release Notes
+# Pyxross Workshop v0.9.7 Release Notes
 
 ## Downloads
 
-Prebuilt portable binaries for **v0.9.6**:
+Prebuilt portable binaries for **v0.9.7**:
 
-- **Linux AppImage (x86_64, GLIBC 2.35+):** `pyxross-0.9.6-linux-x86_64.AppImage`
-- **Linux Portable Archive (x86_64, GLIBC 2.35+):** `pyxross-0.9.6-linux-x86_64.tar.gz`
-- **Windows Portable ZIP (x86_64, Windows 10/11):** `pyxross-0.9.6-windows-x86_64-portable.zip`
+- **Linux AppImage (x86_64, GLIBC 2.35+):** `pyxross-0.9.7-linux-x86_64.AppImage`
+- **Linux Portable Archive (x86_64, GLIBC 2.35+):** `pyxross-0.9.7-linux-x86_64.tar.gz`
+- **Windows Portable ZIP (x86_64, Windows 10/11):** `pyxross-0.9.7-windows-x86_64-portable.zip`
 
-## What's New in 0.9.6
+## What's New in 0.9.7
 
-- **Selection & Transform UX Overhaul:**
-  - **Persistent Selection Across Layers & Panels:** Switching layers or clicking panels/outside-workspace areas preserves the active selection mask (automatically recapturing its snapshot for the newly active layer), making cross-layer mask workflows seamless.
-  - **Mask-Only Arrow Key Nudge:** When no transform is active, arrow keys move only the selection mask without cutting pixels into a transform; transform mode is triggered explicitly via **Ctrl + Left-Click**.
-  - **Ergonomic Brush Selection Shortcut (`Z`):** Moved the default Brush Selection Tool shortcut from `B` to `Z` (within easy reach under the WASD cluster, while preserving `Z` vertical-flip inside the Tile Tool).
-- **Smarter MCP Server for Region-Based Pixel Art (5 New Tools):**
-  - **Region = Frame Guidance & Clean Defaults:** Expanded MCP `instructions` and schemas to document the `tile_width × tile_height` region grid model; `project_new` no longer creates a 4-frame empty `"Animation 1"` by default, and `import_png` / `img2pixel_convert` default `tile_size` to the image dimensions (with optional `tile_width`/`tile_height`, `cols`/`rows`, and `create_animation`).
-  - **`project_set_tile_size`:** Dynamically change a project's region/frame size without recreating the project, complete with `region_grid` metadata and alignment warnings.
-  - **`draw_ascii_grid`:** Draw complete sprites or tiles in one undoable call using a palette legend and 2D character grid (with `region: {col, row}` support).
-  - **`canvas_inspect_ascii` & `canvas_analyze`:** Inspect regions with pixel-exact ASCII maps + hex color legends, color histograms, tight bounding boxes, and an `occupied_regions` map.
-  - **`palette_extract_from_canvas`:** Extract dominant colors from any layer, rectangle, or region and optionally load them into the active palette.
-  - **Region Addressing Everywhere:** Added `region: {col, row}` support to `canvas_snapshot`, `canvas_read_pixels`, `draw_clear_rect`, and `anim_add_frames` (plus `region_index` and alignment/bounds warnings).
+- **Pure-Rust Algorithmic Pixel-Art MCP Engine (10 New Tools):**
+  - **`compile_sprite`:** Declaratively compiles multi-layer JSON recipes (geometry, symmetry, 2.5D shading, inter-layer AO, sel-out outlines, details, autofix, lint) into real Pyxross layers in one atomic undoable step.
+  - **`draw_construct`:** Pixel-perfect Catmull-Rom curves, tapered capsules and limb chains, 2D SDF booleans, cylindrical surface wrap, and foreshortened symmetry under `alpha_lock`, `palette_lock`, and clip masks.
+  - **`draw_auto_shade` & `draw_auto_outline`:** Per-span 2.5D surface shading (`cylinder_v`, `cylinder_h`, `dome`, `flat_bevel`, `drape`), inter-layer ambient occlusion, material shaders (`matte`, `metal`, `cloth`, `rough_cluster`), ordered dithering, directional sel-out outlines, and articulation seams.
+  - **`canvas_perceive` & `canvas_diagnostic_snapshot`:** Connected-component adjacency graphs, Zhang-Suen skeleton/constriction extraction, layer-fit overhang/gap auditing, and coordinate-ruler diagnostic PNG overlays.
+  - **`canvas_lint` & `canvas_autofix`:** Detects and safely fixes pinholes, exterior orphans, L-corner doubles, jaggies, banding, pillow-shading, and palette leaks while preserving intentional interior details.
+  - **`palette_synthesize_ramp` & `edit_component_or_warp`:** Hue-shifted OKLab palette ramp synthesis, isolated component move/erase/recolor/RotSprite-rotation, and palette-pure piecewise anchor warping.
+- **Dedicated MCP Server Panel (`Options → MCP Server...`):**
+  - Standalone resizable floating panel with status indicator dot, Start/Stop toggle, port selector, endpoint URL, client JSON snippet, one-click Copy JSON / Copy URL buttons, and live call counter.
+- **5-Minute Portable Autosaves:**
+  - Automatically backs up unsaved open tabs as single-file `.pyxross` archives inside an `autosaves/` directory next to the executable or AppImage every 5 minutes (keeping up to 10 recent backups per project without clearing the dirty flag).
+- **Recent Projects (`File → Recent Projects ▸`):**
+  - Persistent MRU submenu listing up to 8 recently opened or saved projects with hover paths, missing-file cleanup, and Clear Recent Projects.
+- **Selection Undo/Redo & Live Size Badge:**
+  - Selection transitions are now tracked in Undo/Redo history (`SelectionCommand`) so normal pixel/layer undos no longer drop the active selection.
+  - Added a theme-linked `W:… H:…` dimension readout beside the bottom-right of the cursor during live marquee, lasso, and region-cell selection drags.
 
-## Performance & Fixes
+## Documentation & Hygiene
 
-- **Disjoint Multi-Selection Flip Fix:** Flipping two or more separate selected regions now mirrors only selected pixels and leaves unselected pixels between them completely untouched (also synced selection masks after MCP `selection_flip`).
-- **Brush Selection Preview Outside Mask:** The Brush Selection Tool cursor preview now remains visible outside the current selection mask on both the main canvas and Frame Edit canvas.
-- **MCP Import Animation Sync:** `import_pyxel` and `import_aseprite` now synchronize the animation playback controller immediately on import.
+- Overhauled `README.md` with an emoji-free layout showcasing features through v0.9.7 and updated `docs/MCP.md` with the new panel location and tool catalog.
+- Added `/autosaves` and `/.agents` to `.gitignore`.
 
 ## Package Contents
 
