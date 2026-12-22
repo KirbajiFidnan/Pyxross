@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::collections::HashMap;
 
 use crate::core::anim::AnimationController;
+use crate::core::assist::workflow::AssistMetadata;
 use crate::core::brush::{BrushPattern, BrushShape, BrushSpec, ScatterShape};
 use crate::core::buffer::PixelBuffer;
 use crate::core::camera::Camera;
@@ -86,10 +87,10 @@ pub struct Ownership {
 
 impl Ownership {
     pub const ALL: &'static [Self] = &[
-        Self { category: "document/layers", owner: OwnerClass::ProjectLocal, fields: "layers", close_policy: "discard with session" },
+        Self { category: "document/layers", owner: OwnerClass::ProjectLocal, fields: "layers, assist", close_policy: "discard with session" },
         Self { category: "project metadata/path/dirty", owner: OwnerClass::ProjectLocal, fields: "id, name, path, modified", close_policy: "guard dirty" },
         Self { category: "save/recovery/autosave", owner: OwnerClass::ProjectLocal, fields: "save_generation, recovery_key, recovery_pending, autosave_generation, last_autosave, recovery", close_policy: "clear with session" },
-        Self { category: "undo", owner: OwnerClass::ProjectLocal, fields: "undo", close_policy: "discard with session" },
+        Self { category: "undo", owner: OwnerClass::ProjectLocal, fields: "undo, checkpoints", close_policy: "discard with session" },
         Self { category: "selection", owner: OwnerClass::ProjectLocal, fields: "selection, selection_snapshot, gesture", close_policy: "discard with session" },
         Self { category: "transform", owner: OwnerClass::ProjectLocal, fields: "transform, stroke, transform_algorithm", close_policy: "discard with session" },
         Self { category: "clipboard", owner: OwnerClass::ProjectLocal, fields: "clipboard, os_clipboard_available", close_policy: "discard with session" },
@@ -131,6 +132,17 @@ impl Default for DrawSettings {
             pattern: BrushPattern::NORMAL,
         }
     }
+}
+
+/// Named in-memory snapshot of a project's canvas, palette, and assist metadata.
+#[derive(Clone)]
+pub struct ProjectCheckpoint {
+    pub name: String,
+    pub layers: LayerStack,
+    pub tile_size: TileSize,
+    pub active_palette: usize,
+    pub palettes: Vec<Palette>,
+    pub assist: AssistMetadata,
 }
 
 /// All state that must survive switching away from a project.
@@ -195,6 +207,8 @@ pub struct ProjectSession {
     pub last_autosave: Option<std::time::Instant>,
     pub recovery: Option<RecoveryJournal>,
     pub last_error: Option<String>,
+    pub assist: AssistMetadata,
+    pub checkpoints: Vec<ProjectCheckpoint>,
 }
 
 /// The in-flight Fieldier selection gesture.
@@ -696,6 +710,7 @@ impl ProjectSession {
                 .map_or_else(Vec::new, |palette| palette.colors.clone()),
             tile_palette: self.tile_palette.clone(),
             editor: crate::core::document::EditorSettings::default(),
+            assist: self.assist.clone(),
         }
     }
 
@@ -860,6 +875,8 @@ impl ProjectSession {
             }
         }
         self.tile_palette = doc.tile_palette.clone();
+        self.assist = doc.assist.clone();
+        self.checkpoints.clear();
         // Integrated tile model: the buffer is the edit surface, so every
         // tiled cell must be BAKED into its footprint on load (old documents
         // stored only the tilemap; the buffer may be stale). The root palette
@@ -921,6 +938,8 @@ impl ProjectSession {
             last_autosave: None,
             recovery: None,
             last_error: None,
+            assist: AssistMetadata::default(),
+            checkpoints: Vec::new(),
         }
     }
 

@@ -150,6 +150,21 @@ impl Img2PixelHost {
         std::mem::take(&mut self.events)
     }
 
+    /// Drops retained source/output pixel buffers and GPU textures while keeping
+    /// user parameters and remembered preset settings intact.
+    pub fn clear_buffers(&mut self) {
+        self.src_w = 1;
+        self.src_h = 1;
+        self.src_rgba = vec![0, 0, 0, 0];
+        self.project_palette = Vec::new();
+        self.last_params = None;
+        self.cached_output = None;
+        self.preview_texture = None;
+        self.source_texture = None;
+        self.status_message = None;
+        self.events.clear();
+    }
+
     fn ensure_output(&mut self, ctx: &egui::Context) -> &Img2PixelOutput {
         if self.last_params.as_ref() != Some(&self.params) || self.cached_output.is_none() {
             let out = process_image_to_pixel(

@@ -90,6 +90,13 @@ impl CurveTransform {
 
     /// The flattened spline as canvas-space float points.
     pub fn polyline(&self) -> Vec<(f32, f32)> {
+        if self
+            .points
+            .iter()
+            .any(|&(x, y)| !x.is_finite() || !y.is_finite())
+        {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for segment in 0..CONTROL_POINTS - 1 {
             let p0 = if segment == 0 {
@@ -110,7 +117,11 @@ impl CurveTransform {
             let first = usize::from(segment != 0);
             for step in first..=steps {
                 let t = step as f32 / steps as f32;
-                out.push(catmull_rom(p0, p1, p2, p3, t));
+                let pt = catmull_rom(p0, p1, p2, p3, t);
+                if !pt.0.is_finite() || !pt.1.is_finite() {
+                    return Vec::new();
+                }
+                out.push(pt);
             }
         }
         out
@@ -206,10 +217,22 @@ fn catmull_rom(
     )
 }
 
-/// Sample count for one segment: two per pixel of chord, at least two.
+const MAX_CURVE_SEGMENT_STEPS: usize = 16_384;
+
+/// Sample count for one segment: two per pixel of chord, clamped to `2..=16_384`.
 fn segment_steps(p1: (f32, f32), p2: (f32, f32)) -> usize {
-    let chord = ((p2.0 - p1.0).powi(2) + (p2.1 - p1.1).powi(2)).sqrt();
-    ((chord * SAMPLES_PER_PIXEL).ceil() as usize).max(2)
+    if !p1.0.is_finite() || !p1.1.is_finite() || !p2.0.is_finite() || !p2.1.is_finite() {
+        return 2;
+    }
+    let chord = (p2.0 as f64 - p1.0 as f64).hypot(p2.1 as f64 - p1.1 as f64);
+    if !chord.is_finite() {
+        return MAX_CURVE_SEGMENT_STEPS;
+    }
+    let steps = (chord * SAMPLES_PER_PIXEL as f64).ceil();
+    if !steps.is_finite() {
+        return MAX_CURVE_SEGMENT_STEPS;
+    }
+    (steps.min(MAX_CURVE_SEGMENT_STEPS as f64) as usize).clamp(2, MAX_CURVE_SEGMENT_STEPS)
 }
 
 fn point_distance(a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -312,5 +335,18 @@ mod tests {
         let curve = CurveTransform::line((10, 10), (30, 10));
         let bounds = curve.bounds(1).expect("a line has bounds");
         assert_eq!(bounds, Rect2i::new(9, 9, 22, 2));
+    }
+
+    #[test]
+    fn polyline_guards_non_finite_and_extreme_chords() {
+        let mut nan_curve = CurveTransform::line((0, 0), (100, 0));
+        nan_curve.set_gizmo(0, (f32::NAN, 10.0));
+        assert!(nan_curve.polyline().is_empty());
+
+        let mut extreme_curve = CurveTransform::line((0, 0), (100, 0));
+        extreme_curve.set_gizmo(1, (1e20, 0.0));
+        let poly = extreme_curve.polyline();
+        assert!(!poly.is_empty());
+        assert!(poly.len() <= CONTROL_POINTS * (MAX_CURVE_SEGMENT_STEPS + 1));
     }
 }

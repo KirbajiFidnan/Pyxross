@@ -70,6 +70,15 @@ impl ImportPyxelHost {
     pub fn set_error(&self, msg: String) {
         self.view.borrow_mut().error = Some(msg);
     }
+
+    /// Drops retained preview pixel buffers while preserving scalar metadata.
+    pub fn clear_buffers(&self) {
+        let mut view = self.view.borrow_mut();
+        view.preview_rgba = Vec::new();
+        view.error = None;
+        view.preview_generation = view.preview_generation.wrapping_add(1);
+        self.events.borrow_mut().clear();
+    }
 }
 
 struct ImportPyxelComponent {
@@ -88,6 +97,7 @@ impl ImportPyxelComponent {
             || view.height == 0
             || view.preview_rgba.len() != view.width * view.height * 4
         {
+            self.preview_tex = None;
             return None;
         }
         if let Some((gen, tex)) = &self.preview_tex {
@@ -302,24 +312,27 @@ impl ImportPyxelComponent {
 
 impl Component for ImportPyxelComponent {
     fn ui(&mut self, ui: &mut egui::Ui, _view: &NestView, chrome: &PanelChrome) {
-        let view = self.host.view.borrow().clone();
         let mut emitted = None;
         let total_h = ui.available_height().max(240.0);
-        ui.horizontal_top(|ui| {
-            ui.set_min_height(total_h);
-            ui.allocate_ui_with_layout(
-                vec2(FORM_PANE_WIDTH, total_h),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    emitted = self.draw_left_pane(ui, &view, chrome);
-                },
-            );
-            ui.add_space(10.0);
-            ui.vertical(|ui| {
+        {
+            let view_rc = self.host.view.clone();
+            let view = view_rc.borrow();
+            ui.horizontal_top(|ui| {
                 ui.set_min_height(total_h);
-                self.draw_right_preview(ui, &view, chrome);
+                ui.allocate_ui_with_layout(
+                    vec2(FORM_PANE_WIDTH, total_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        emitted = self.draw_left_pane(ui, &view, chrome);
+                    },
+                );
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.set_min_height(total_h);
+                    self.draw_right_preview(ui, &view, chrome);
+                });
             });
-        });
+        }
 
         if let Some(ev) = emitted {
             self.host.events.borrow_mut().push(ev);
@@ -376,5 +389,23 @@ mod tests {
         assert_eq!(spec.metadata.title, "Import Pyxel");
         assert!(!spec.metadata.can_pop_out);
         assert_eq!(spec.placement, PanelPlacement::Floating);
+    }
+
+    #[test]
+    fn clear_buffers_drops_preview_rgba() {
+        let host = ImportPyxelHost::new();
+        {
+            let mut v = host.view.borrow_mut();
+            v.width = 16;
+            v.height = 16;
+            v.preview_rgba = vec![255; 16 * 16 * 4];
+            v.error = Some("stale".to_owned());
+        }
+        let gen_before = host.view.borrow().preview_generation;
+        host.clear_buffers();
+        let v = host.view.borrow();
+        assert!(v.preview_rgba.is_empty());
+        assert!(v.error.is_none());
+        assert_ne!(v.preview_generation, gen_before);
     }
 }

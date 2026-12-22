@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 
 pub const BUILTIN_PIXEL_FONT_NAME: &str = "Pixel 5x7";
+pub const MAX_TEXT_DIM: u32 = 4096;
+pub const MAX_TEXT_PIXELS: usize = 16_777_216;
 pub const BUNDLED_MONO_FONT_NAME: &str = "JetBrains Mono";
 const BUNDLED_MONO_BYTES: &[u8] =
     include_bytes!("../../assets/fonts/JetBrainsMonoNLNerdFont-Regular.ttf");
@@ -303,6 +305,25 @@ pub fn render_text(params: &TextRenderParams, font_bytes: Option<&[u8]>) -> Text
     render_pixel_5x7(params)
 }
 
+fn empty_text_layout(line_height: i32) -> TextLayout {
+    TextLayout {
+        width: 0,
+        height: 0,
+        rgba: Vec::new(),
+        line_height,
+        lines: Vec::new(),
+    }
+}
+
+fn allocate_text_rgba(width: u32, height: u32) -> Option<Vec<u8>> {
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    if pixels > MAX_TEXT_PIXELS {
+        return None;
+    }
+    let byte_len = pixels.checked_mul(4)?;
+    Some(vec![0u8; byte_len])
+}
+
 fn render_ab_glyph(font: &FontRef<'_>, params: &TextRenderParams) -> TextLayout {
     let size = params.font_size.clamp(5, 256) as f32;
     let scaled = font.as_scaled(PxScale::from(size));
@@ -317,7 +338,8 @@ fn render_ab_glyph(font: &FontRef<'_>, params: &TextRenderParams) -> TextLayout 
     let mut max_w = 10i32;
 
     let mut char_idx = 0usize;
-    let raw_lines: Vec<&str> = params.text.split('\n').collect();
+    let max_lines = (MAX_TEXT_DIM as usize / (line_height as usize).max(1)).saturating_add(1);
+    let raw_lines: Vec<&str> = params.text.split('\n').take(max_lines).collect();
     for (li, line_str) in raw_lines.iter().enumerate() {
         let y_top = li as i32 * line_height;
         let baseline_y = y_top + ascent;
@@ -326,6 +348,9 @@ fn render_ab_glyph(font: &FontRef<'_>, params: &TextRenderParams) -> TextLayout 
         let mut stops = Vec::new();
 
         for ch in line_str.chars() {
+            if cursor_x > MAX_TEXT_DIM as f32 + 64.0 {
+                break;
+            }
             stops.push((cursor_x.round() as i32, char_idx));
             let gid = scaled.glyph_id(ch);
             if let Some(prev) = prev_gid {
@@ -337,11 +362,11 @@ fn render_ab_glyph(font: &FontRef<'_>, params: &TextRenderParams) -> TextLayout 
             );
             if let Some(outlined) = font.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
-                max_w = max_w.max(bounds.max.x.ceil() as i32 + pad);
+                max_w = max_w.max((bounds.max.x.ceil() as i32).saturating_add(pad));
                 line_glyphs.push((li, outlined));
             }
             cursor_x += scaled.h_advance(gid);
-            max_w = max_w.max(cursor_x.ceil() as i32 + pad);
+            max_w = max_w.max((cursor_x.ceil() as i32).saturating_add(pad));
             prev_gid = Some(gid);
             char_idx += 1;
         }
@@ -350,7 +375,7 @@ fn render_ab_glyph(font: &FontRef<'_>, params: &TextRenderParams) -> TextLayout 
         char_idx += 1; // account for '\n'
     }
 
-    let width = max_w.max(8) as u32;
+    let width = (max_w.max(8) as u32).min(MAX_TEXT_DIM);
     let max_content_w = (width as i32 - 2 * pad).max(0);
     let mut line_dx = vec![0i32; lines.len()];
     for (li, line) in lines.iter_mut().enumerate() {
@@ -363,13 +388,20 @@ fn render_ab_glyph(font: &FontRef<'_>, params: &TextRenderParams) -> TextLayout 
         line_dx[li] = dx;
         if dx != 0 {
             for (x, _) in &mut line.stops {
-                *x += dx;
+                *x = x.saturating_add(dx);
             }
         }
     }
 
-    let height = ((raw_lines.len() as i32) * line_height + pad).max(line_height) as u32;
-    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let raw_h = raw_lines
+        .len()
+        .saturating_mul(line_height as usize)
+        .saturating_add(pad as usize)
+        .max(line_height as usize);
+    let height = raw_h.min(MAX_TEXT_DIM as usize) as u32;
+    let Some(mut rgba) = allocate_text_rgba(width, height) else {
+        return empty_text_layout(line_height);
+    };
     let color = [params.color[0], params.color[1], params.color[2], 255];
 
     for (li, outlined) in line_glyphs {
@@ -383,7 +415,7 @@ fn render_ab_glyph(font: &FontRef<'_>, params: &TextRenderParams) -> TextLayout 
             let px = bounds.min.x.floor() as i32 + gx as i32 + ox;
             let py = bounds.min.y.floor() as i32 + gy as i32;
             if px >= 0 && py >= 0 && (px as u32) < width && (py as u32) < height {
-                let idx = ((py as u32 * width + px as u32) * 4) as usize;
+                let idx = (py as usize * width as usize + px as usize) * 4;
                 rgba[idx..idx + 4].copy_from_slice(&color);
             }
         });
@@ -405,28 +437,49 @@ fn render_pixel_5x7(params: &TextRenderParams) -> TextLayout {
     let line_height = 8 * scale;
     let pad = scale;
 
-    let raw_lines: Vec<&str> = params.text.split('\n').collect();
+    let max_lines = (MAX_TEXT_DIM as usize / (line_height as usize).max(1)).saturating_add(1);
+    let raw_lines: Vec<&str> = params.text.split('\n').take(max_lines).collect();
     let max_chars = raw_lines
         .iter()
         .map(|l| l.chars().count())
         .max()
-        .unwrap_or(0) as i32;
-    let width = (max_chars * advance + pad * 2).max(8 * scale) as u32;
-    let height = ((raw_lines.len() as i32) * line_height + pad).max(line_height) as u32;
+        .unwrap_or(0);
+    let raw_w = max_chars
+        .saturating_mul(advance as usize)
+        .saturating_add((pad as usize).saturating_mul(2))
+        .max((8 * scale) as usize);
+    let width = raw_w.min(MAX_TEXT_DIM as usize) as u32;
+    let raw_h = raw_lines
+        .len()
+        .saturating_mul(line_height as usize)
+        .saturating_add(pad as usize)
+        .max(line_height as usize);
+    let height = raw_h.min(MAX_TEXT_DIM as usize) as u32;
 
-    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let Some(mut rgba) = allocate_text_rgba(width, height) else {
+        return empty_text_layout(line_height);
+    };
     let color = [params.color[0], params.color[1], params.color[2], 255];
     let mut lines = Vec::new();
     let mut char_idx = 0usize;
 
-    let max_content_w = (max_chars * advance).max(0);
+    let max_content_w = max_chars
+        .saturating_mul(advance as usize)
+        .min((width as usize).saturating_sub((pad as usize) * 2)) as i32;
     for (li, line_str) in raw_lines.iter().enumerate() {
         let y0 = li as i32 * line_height + pad;
-        let line_w = line_str.chars().count() as i32 * advance;
+        let line_w = line_str
+            .chars()
+            .count()
+            .saturating_mul(advance as usize)
+            .min(i32::MAX as usize) as i32;
         let dx = align_offset(params.align, max_content_w, line_w);
         let mut x0 = pad + dx;
         let mut stops = Vec::new();
         for ch in line_str.chars() {
+            if x0 >= width as i32 {
+                break;
+            }
             stops.push((x0, char_idx));
             let bitmap = glyph_5x7(ch);
             for (row, &bits) in bitmap.iter().enumerate() {
@@ -441,7 +494,7 @@ fn render_pixel_5x7(params: &TextRenderParams) -> TextLayout {
                                     && (px as u32) < width
                                     && (py as u32) < height
                                 {
-                                    let idx = ((py as u32 * width + px as u32) * 4) as usize;
+                                    let idx = (py as usize * width as usize + px as usize) * 4;
                                     rgba[idx..idx + 4].copy_from_slice(&color);
                                 }
                             }
@@ -657,5 +710,35 @@ mod tests {
         let x_center = center.lines[1].stops[0].0;
         let x_right = right.lines[1].stops[0].0;
         assert!(x_left < x_center && x_center < x_right);
+    }
+
+    #[test]
+    fn oversized_text_clamps_dimensions_without_overflow_or_oom() {
+        let huge_line = "W".repeat(5000);
+        let huge_lines = "A\n".repeat(2000);
+        for (font_name, text_val, font_size) in [
+            (BUILTIN_PIXEL_FONT_NAME, huge_line.clone(), 224),
+            (BUILTIN_PIXEL_FONT_NAME, huge_lines.clone(), 224),
+            (BUNDLED_MONO_FONT_NAME, huge_line, 256),
+            (BUNDLED_MONO_FONT_NAME, huge_lines, 256),
+        ] {
+            let layout = render_text(
+                &TextRenderParams {
+                    text: text_val,
+                    font_name: font_name.to_owned(),
+                    font_size,
+                    color: [255, 255, 255, 255],
+                    align: TextAlign::Left,
+                },
+                None,
+            );
+            assert!(layout.width <= MAX_TEXT_DIM);
+            assert!(layout.height <= MAX_TEXT_DIM);
+            assert!((layout.width as usize) * (layout.height as usize) <= MAX_TEXT_PIXELS);
+            assert_eq!(
+                layout.rgba.len(),
+                (layout.width as usize) * (layout.height as usize) * 4
+            );
+        }
     }
 }

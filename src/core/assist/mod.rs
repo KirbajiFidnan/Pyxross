@@ -10,4 +10,6 @@ pub mod perception;
 pub mod primitives;
 pub mod recipe;
 pub mod shading;
+pub mod voxel;
 pub mod warp;
+pub mod workflow;

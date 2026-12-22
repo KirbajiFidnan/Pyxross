@@ -4,19 +4,56 @@
 //! Uses `std::net::TcpListener` with zero async runtime bloat so Pyxross stays
 //! a small, portable single binary on both Linux and Windows.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::mcp::protocol::{ERR_PARSE, SERVER_NAME, SERVER_VERSION};
+use crate::mcp::protocol::{ERR_INVALID_REQUEST, ERR_PARSE, SERVER_NAME, SERVER_VERSION};
 
 /// Maximum accepted HTTP request body size (32 MiB — ample for large `draw_blit` PNGs).
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum accepted HTTP request line length in bytes.
+const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024;
+/// Maximum accepted HTTP header line length in bytes.
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+/// Maximum accepted chunk-size / trailer line length in bytes.
+const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
+/// Maximum accepted number of HTTP headers per request.
+const MAX_HEADERS: usize = 64;
+/// Maximum concurrent active HTTP connection threads.
+const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+/// Maximum number of JSON-RPC requests in a single batch array.
+const MAX_BATCH_REQUESTS: usize = 64;
+/// Maximum HTTP response size read by `post_jsonrpc_local`.
+const MAX_CLIENT_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum HTTP response size read by `is_local_server_alive`.
+const MAX_HEALTH_RESPONSE_BYTES: u64 = 64 * 1024;
+
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_connection(active: &AtomicUsize, max: usize) -> bool {
+    let mut cur = active.load(Ordering::Acquire);
+    loop {
+        if cur >= max {
+            return false;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /// Callback invoked for every parsed JSON-RPC 2.0 message.
 /// Returning `None` indicates a JSON-RPC notification (responded with `202 Accepted`).
@@ -38,9 +75,11 @@ impl McpHttpServer {
         let addr = listener.local_addr()?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let requests_served = Arc::new(AtomicU64::new(0));
+        let active_connections = Arc::new(AtomicUsize::new(0));
 
         let shutdown_bg = Arc::clone(&shutdown);
         let served_bg = Arc::clone(&requests_served);
+        let active_bg = Arc::clone(&active_connections);
         let session_id = format!("pyxross-{}-{}", std::process::id(), addr.port());
 
         let thread = thread::Builder::new()
@@ -50,18 +89,33 @@ impl McpHttpServer {
                     if shutdown_bg.load(Ordering::SeqCst) {
                         break;
                     }
-                    let Ok(stream) = incoming else {
+                    let Ok(mut stream) = incoming else {
                         continue;
                     };
                     if shutdown_bg.load(Ordering::SeqCst) {
                         break;
                     }
+                    let acquired = try_acquire_connection(&active_bg, MAX_CONCURRENT_CONNECTIONS);
+                    if !acquired {
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        write_response(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            "application/json",
+                            br#"{"error":"server busy"}"#,
+                            None,
+                        );
+                        continue;
+                    }
+                    let guard = ConnectionGuard(Arc::clone(&active_bg));
                     let h = Arc::clone(&handler);
                     let served = Arc::clone(&served_bg);
                     let sid = session_id.clone();
                     let _ = thread::Builder::new()
                         .name("pyxross-mcp-conn".to_owned())
                         .spawn(move || {
+                            let _guard = guard;
                             handle_connection(stream, &h, &served, &sid);
                         });
                 }
@@ -106,6 +160,26 @@ impl Drop for McpHttpServer {
     }
 }
 
+/// Read a single `\n`-terminated line without buffering more than `max_bytes + 1`
+/// bytes when `\n` is absent. Returns `Ok(None)` on clean EOF.
+fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = reader.by_ref().take(limit).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "line exceeds maximum length",
+        ));
+    }
+    let s = String::from_utf8(buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(s))
+}
+
 fn handle_connection(
     stream: TcpStream,
     handler: &JsonRpcHandler,
@@ -121,10 +195,15 @@ fn handle_connection(
     let mut reader = BufReader::new(stream);
 
     // Read request line.
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-        return;
-    }
+    let request_line = match read_line_bounded(&mut reader, MAX_REQUEST_LINE_BYTES) {
+        Ok(Some(line)) => line,
+        Ok(None) => return,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            write_response(&mut writer, 400, "Bad Request", "text/plain", b"Bad Request", None);
+            return;
+        }
+        Err(_) => return,
+    };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         write_response(&mut writer, 400, "Bad Request", "text/plain", b"Bad Request", None);
@@ -136,28 +215,51 @@ fn handle_connection(
     // Read headers.
     let mut content_length: usize = 0;
     let mut is_chunked = false;
+    let mut header_count: usize = 0;
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let trimmed = line.trim_end_matches(['\r', '\n']);
-                if trimmed.is_empty() {
-                    break;
+        let line = match read_line_bounded(&mut reader, MAX_HEADER_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                write_response(
+                    &mut writer,
+                    431,
+                    "Request Header Fields Too Large",
+                    "text/plain",
+                    b"Request Header Fields Too Large",
+                    None,
+                );
+                return;
+            }
+            Err(_) => return,
+        };
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            write_response(
+                &mut writer,
+                431,
+                "Request Header Fields Too Large",
+                "text/plain",
+                b"Too Many Headers",
+                None,
+            );
+            return;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "content-length" {
+                if let Ok(len) = val.parse::<usize>() {
+                    content_length = len;
                 }
-                if let Some((k, v)) = trimmed.split_once(':') {
-                    let key = k.trim().to_ascii_lowercase();
-                    let val = v.trim();
-                    if key == "content-length" {
-                        if let Ok(len) = val.parse::<usize>() {
-                            content_length = len;
-                        }
-                    } else if key == "transfer-encoding"
-                        && val.to_ascii_lowercase().contains("chunked")
-                    {
-                        is_chunked = true;
-                    }
-                }
+            } else if key == "transfer-encoding"
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
             }
         }
     }
@@ -259,6 +361,29 @@ fn handle_connection(
 
             // Handle both single JSON-RPC object and batch array.
             if let Value::Array(items) = parsed {
+                if items.len() > MAX_BATCH_REQUESTS {
+                    let err = json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {
+                            "code": ERR_INVALID_REQUEST,
+                            "message": format!(
+                                "Batch size {} exceeds maximum of {MAX_BATCH_REQUESTS}",
+                                items.len()
+                            )
+                        }
+                    });
+                    let bytes = serde_json::to_vec(&err).unwrap_or_default();
+                    write_response(
+                        &mut writer,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        &bytes,
+                        Some(session_id),
+                    );
+                    return;
+                }
                 let mut replies = Vec::new();
                 for item in items {
                     if let Some(reply) = handler(item) {
@@ -327,20 +452,18 @@ fn handle_connection(
 fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        if reader.read_line(&mut size_line)? == 0 {
+        let Some(size_line) = read_line_bounded(reader, MAX_CHUNK_LINE_BYTES)? else {
             break;
-        }
+        };
         let hex = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex, 16)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk size"))?;
         if chunk_len == 0 {
-            // Drain trailing CRLF.
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
+            // Drain trailing CRLF / trailer line with bounded read.
+            let _ = read_line_bounded(reader, MAX_CHUNK_LINE_BYTES)?;
             break;
         }
-        if out.len() + chunk_len > MAX_BODY_BYTES {
+        if chunk_len > MAX_BODY_BYTES.saturating_sub(out.len()) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "chunked body too large",
@@ -410,7 +533,8 @@ pub fn post_jsonrpc_local(port: u16, payload: &Value) -> Result<Option<Value>, S
         .map_err(|e| format!("write failed: {e}"))?;
 
     let mut raw = Vec::new();
-    stream
+    Read::by_ref(&mut stream)
+        .take(MAX_CLIENT_RESPONSE_BYTES)
         .read_to_end(&mut raw)
         .map_err(|e| format!("read failed: {e}"))?;
 
@@ -447,7 +571,221 @@ pub fn is_local_server_alive(port: u16) -> bool {
             .as_bytes(),
     );
     let mut buf = Vec::with_capacity(512);
-    let _ = stream.read_to_end(&mut buf);
+    let _ = Read::by_ref(&mut stream)
+        .take(MAX_HEALTH_RESPONSE_BYTES)
+        .read_to_end(&mut buf);
     let text = String::from_utf8_lossy(&buf);
     text.contains("200 OK") && text.contains(SERVER_NAME)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Condvar, Mutex};
+
+    struct CountingRepeatReader {
+        byte: u8,
+        remaining: usize,
+        bytes_pulled: usize,
+    }
+
+    impl Read for CountingRepeatReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.remaining);
+            buf[..n].fill(self.byte);
+            self.remaining -= n;
+            self.bytes_pulled += n;
+            Ok(n)
+        }
+    }
+
+    fn send_raw_http(port: u16, raw: &[u8]) -> String {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        stream.write_all(raw).unwrap();
+        stream.flush().unwrap();
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp);
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    #[test]
+    fn read_line_bounded_rejects_oversized_line_without_buffering_all() {
+        let source = CountingRepeatReader {
+            byte: b'a',
+            remaining: 1_000_000,
+            bytes_pulled: 0,
+        };
+        let mut reader = BufReader::with_capacity(16, source);
+        let err = read_line_bounded(&mut reader, 128).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // BufReader pulls in multiples of 16 bytes; must stop well below 1_000_000.
+        assert!(reader.get_ref().bytes_pulled <= 128 + 1 + 16);
+
+        let mut ok_reader = BufReader::new(&b"GET /health HTTP/1.1\r\n\r\n"[..]);
+        assert_eq!(
+            read_line_bounded(&mut ok_reader, 128).unwrap().as_deref(),
+            Some("GET /health HTTP/1.1\r\n")
+        );
+        assert_eq!(
+            read_line_bounded(&mut ok_reader, 128).unwrap().as_deref(),
+            Some("\r\n")
+        );
+        assert_eq!(read_line_bounded(&mut ok_reader, 128).unwrap(), None);
+    }
+
+    #[test]
+    fn http_server_rejects_oversized_header_and_too_many_headers() {
+        let handler: JsonRpcHandler = Arc::new(|req| {
+            Some(json!({ "jsonrpc": "2.0", "id": req["id"].clone(), "result": "ok" }))
+        });
+        let server = McpHttpServer::start(0, handler).unwrap();
+        let port = server.port();
+
+        // 1. Oversized header line (> MAX_HEADER_LINE_BYTES)
+        let big_val = "x".repeat(MAX_HEADER_LINE_BYTES + 128);
+        let req_big_hdr = format!(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: {big_val}\r\n\r\n"
+        );
+        let resp = send_raw_http(port, req_big_hdr.as_bytes());
+        assert!(resp.starts_with("HTTP/1.1 431"), "unexpected resp: {resp}");
+
+        // 2. Too many headers (> MAX_HEADERS)
+        let mut req_many = String::from("GET /health HTTP/1.1\r\n");
+        for i in 0..=MAX_HEADERS {
+            req_many.push_str(&format!("X-H-{i}: 1\r\n"));
+        }
+        req_many.push_str("\r\n");
+        let resp = send_raw_http(port, req_many.as_bytes());
+        assert!(resp.starts_with("HTTP/1.1 431"), "unexpected resp: {resp}");
+
+        // 3. Oversized request line (> MAX_REQUEST_LINE_BYTES)
+        let big_path = "a".repeat(MAX_REQUEST_LINE_BYTES + 64);
+        let req_big_line = format!("GET /{big_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let resp = send_raw_http(port, req_big_line.as_bytes());
+        assert!(resp.starts_with("HTTP/1.1 400"), "unexpected resp: {resp}");
+
+        // 4. Oversized chunk-size line (> MAX_CHUNK_LINE_BYTES)
+        let big_chunk_ext = "0;".to_owned() + &"b".repeat(MAX_CHUNK_LINE_BYTES + 64) + "\r\n\r\n";
+        let req_chunk = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n{big_chunk_ext}"
+        );
+        let resp = send_raw_http(port, req_chunk.as_bytes());
+        assert!(resp.starts_with("HTTP/1.1 400"), "unexpected resp: {resp}");
+    }
+
+    #[test]
+    fn http_server_enforces_batch_size_limit() {
+        let called = Arc::new(AtomicUsize::new(0));
+        let called_clone = Arc::clone(&called);
+        let handler: JsonRpcHandler = Arc::new(move |req| {
+            called_clone.fetch_add(1, Ordering::Relaxed);
+            Some(json!({ "jsonrpc": "2.0", "id": req["id"].clone(), "result": true }))
+        });
+        let server = McpHttpServer::start(0, handler).unwrap();
+        let port = server.port();
+
+        // Batch of MAX_BATCH_REQUESTS + 1 must be rejected cleanly before invoking handler.
+        let oversized: Vec<Value> = (0..=MAX_BATCH_REQUESTS)
+            .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+            .collect();
+        let err_resp = post_jsonrpc_local(port, &Value::Array(oversized))
+            .unwrap()
+            .expect("oversized batch must return JSON-RPC error");
+        assert_eq!(err_resp["error"]["code"], ERR_INVALID_REQUEST);
+        assert_eq!(called.load(Ordering::Relaxed), 0);
+
+        // Batch of exact MAX_BATCH_REQUESTS must succeed.
+        let exact: Vec<Value> = (0..MAX_BATCH_REQUESTS)
+            .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+            .collect();
+        let ok_resp = post_jsonrpc_local(port, &Value::Array(exact))
+            .unwrap()
+            .expect("exact-limit batch must succeed");
+        assert_eq!(ok_resp.as_array().unwrap().len(), MAX_BATCH_REQUESTS);
+        assert_eq!(called.load(Ordering::Relaxed), MAX_BATCH_REQUESTS);
+    }
+
+    #[test]
+    fn http_server_enforces_max_concurrent_connections_with_503() {
+        let entered = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let entered_h = Arc::clone(&entered);
+        let gate_h = Arc::clone(&gate);
+        let handler: JsonRpcHandler = Arc::new(move |req| {
+            {
+                let (lock, cvar) = &*entered_h;
+                let mut count = lock.lock().unwrap();
+                *count += 1;
+                cvar.notify_all();
+            }
+            {
+                let (lock, cvar) = &*gate_h;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cvar.wait(open).unwrap();
+                }
+            }
+            Some(json!({ "jsonrpc": "2.0", "id": req["id"].clone(), "result": "ok" }))
+        });
+
+        let server = McpHttpServer::start(0, handler).unwrap();
+        let port = server.port();
+
+        let mut handles = Vec::with_capacity(MAX_CONCURRENT_CONNECTIONS);
+        for i in 0..MAX_CONCURRENT_CONNECTIONS {
+            handles.push(thread::spawn(move || {
+                post_jsonrpc_local(
+                    port,
+                    &json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }),
+                )
+            }));
+        }
+
+        // Wait deterministically until all MAX_CONCURRENT_CONNECTIONS slots are active.
+        {
+            let (lock, cvar) = &*entered;
+            let mut count = lock.lock().unwrap();
+            while *count < MAX_CONCURRENT_CONNECTIONS {
+                count = cvar.wait(count).unwrap();
+            }
+        }
+
+        // Connection MAX_CONCURRENT_CONNECTIONS + 1 must receive 503 Service Unavailable.
+        let busy_resp = send_raw_http(
+            port,
+            b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            busy_resp.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "expected 503, got: {busy_resp}"
+        );
+
+        // Release all active connections and ensure every client succeeded.
+        {
+            let (lock, cvar) = &*gate;
+            let mut open = lock.lock().unwrap();
+            *open = true;
+            cvar.notify_all();
+        }
+        for handle in handles {
+            let res = handle.join().unwrap().unwrap();
+            assert!(res.is_some());
+        }
+    }
+
+    #[test]
+    fn connection_guard_decrements_even_on_panic() {
+        let counter = Arc::new(AtomicUsize::new(1));
+        let c = Arc::clone(&counter);
+        let res = std::panic::catch_unwind(move || {
+            let _guard = ConnectionGuard(c);
+            panic!("simulated handler panic");
+        });
+        assert!(res.is_err());
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
 }

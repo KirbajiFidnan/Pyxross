@@ -85,6 +85,11 @@ pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, P
     Ok(out)
 }
 
+/// Maximum accepted PNG width or height in pixels.
+const MAX_PNG_DIMENSION: u32 = 16_384;
+/// Maximum accepted decoded RGBA buffer size (256 MiB).
+const MAX_PNG_RGBA_BYTES: usize = 256 * 1024 * 1024;
+
 /// Decodes any valid PNG (palette/indexed, grayscale, grayscale+alpha, RGB,
 /// RGBA; 1/2/4/8/16-bit) into 8-bit RGBA pixels.
 ///
@@ -96,9 +101,31 @@ pub fn decode_png(data: &[u8]) -> Result<PngImage, PngError> {
         .read_info()
         .map_err(|e| PngError::Decode(e.to_string()))?;
 
+    let info = reader.info();
+    if info.width > MAX_PNG_DIMENSION || info.height > MAX_PNG_DIMENSION {
+        return Err(PngError::Decode(format!(
+            "png dimensions {}x{} exceed maximum {}x{}",
+            info.width, info.height, MAX_PNG_DIMENSION, MAX_PNG_DIMENSION
+        )));
+    }
+    let expected_rgba_bytes = (info.width as usize)
+        .checked_mul(info.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| PngError::Decode("png dimensions overflow rgba byte count".to_string()))?;
+    if expected_rgba_bytes > MAX_PNG_RGBA_BYTES {
+        return Err(PngError::Decode(format!(
+            "png rgba buffer size {expected_rgba_bytes} exceeds maximum {MAX_PNG_RGBA_BYTES}"
+        )));
+    }
+
     let buf_len = reader
         .output_buffer_size()
         .ok_or_else(|| PngError::Decode("output buffer size overflow".to_string()))?;
+    if buf_len > MAX_PNG_RGBA_BYTES {
+        return Err(PngError::Decode(format!(
+            "output buffer size {buf_len} exceeds maximum {MAX_PNG_RGBA_BYTES}"
+        )));
+    }
     let mut buf = vec![0u8; buf_len];
     let frame = reader
         .next_frame(&mut buf)
@@ -116,7 +143,12 @@ pub fn decode_png(data: &[u8]) -> Result<PngImage, PngError> {
     }
     let width = frame.width as usize;
     let height = frame.height as usize;
-    let mut rgba = Vec::with_capacity(width * height * 4);
+    let rgba_len = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(4))
+        .filter(|&len| len <= MAX_PNG_RGBA_BYTES)
+        .ok_or_else(|| PngError::Decode("png frame dimensions exceed safety limit".to_string()))?;
+    let mut rgba = Vec::with_capacity(rgba_len);
     match color_type {
         png::ColorType::Rgba => rgba.extend_from_slice(&buf),
         png::ColorType::Rgb => {
@@ -318,5 +350,43 @@ mod tests {
         assert!(encode_png(2, 2, &[0u8; 17]).is_err());
         assert!(encode_png(2, 2, &[]).is_err());
         assert!(encode_png(0, 0, &[0u8; 1]).is_err());
+    }
+
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    0xEDB8_8320 ^ (crc >> 1)
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc ^ 0xFFFF_FFFF
+    }
+
+    fn png_with_patched_ihdr_dims(width: u32, height: u32) -> Vec<u8> {
+        let mut png = encode_png(1, 1, &[0, 0, 0, 0]).unwrap();
+        // Signature (8) + IHDR length (4) + "IHDR" (4) => width at 16..20, height at 20..24.
+        png[16..20].copy_from_slice(&width.to_be_bytes());
+        png[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc = png_crc32(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn decode_rejects_oversized_dimensions_and_rgba_budget_without_oom() {
+        let too_wide = png_with_patched_ihdr_dims(MAX_PNG_DIMENSION + 1, 1);
+        assert!(matches!(decode_png(&too_wide), Err(PngError::Decode(_))));
+
+        let too_tall = png_with_patched_ihdr_dims(1, MAX_PNG_DIMENSION + 1);
+        assert!(matches!(decode_png(&too_tall), Err(PngError::Decode(_))));
+
+        // Within dimension cap (16384x16384) but 1 GiB RGBA exceeds 256 MiB cap.
+        let too_many_bytes = png_with_patched_ihdr_dims(MAX_PNG_DIMENSION, MAX_PNG_DIMENSION);
+        assert!(matches!(decode_png(&too_many_bytes), Err(PngError::Decode(_))));
     }
 }

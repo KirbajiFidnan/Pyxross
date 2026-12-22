@@ -2,8 +2,11 @@
 
 use serde_json::{json, Value};
 
-use crate::core::layer_commands::LayerStackController;
+use crate::core::layer_commands::{
+    LayerAddCommand, LayerProperty, LayerPropertyCommand, LayerStackController,
+};
 use crate::core::model::LayerId;
+use crate::core::undo::{Command, CompositeCommand};
 use crate::mcp::protocol::{ToolCallResult, ToolDef};
 use crate::mcp::tools::{blend_mode_name, parse_blend_mode, resolve_layer_id};
 use crate::ui::project::ProjectStore;
@@ -168,9 +171,16 @@ pub fn handle(
                 .get("activate")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let id = proj.layers.add_layer(lname);
+            let prev_active = proj.layers.active_layer_id();
+            let Some(id) = LayerStackController::new(&mut proj.undo)
+                .add_layer(&mut proj.layers, lname)
+            else {
+                return Some((ToolCallResult::error("failed to create layer"), false));
+            };
             if activate {
                 proj.layers.set_active(id);
+            } else {
+                proj.layers.set_active(prev_active);
             }
             proj.mark_dirty();
             Some((
@@ -194,7 +204,7 @@ pub fn handle(
                     false,
                 ));
             }
-            if proj.layers.remove_layer(id).is_some() {
+            if LayerStackController::new(&mut proj.undo).remove_layer(&mut proj.layers, id) {
                 proj.mark_dirty();
                 Some((
                     ToolCallResult::json(&json!({
@@ -216,7 +226,11 @@ pub fn handle(
                 Ok(id) => id,
                 Err(e) => return Some((ToolCallResult::error(e), false)),
             };
-            let ok = proj.layers.set_name(id, new_name);
+            let ok = LayerStackController::new(&mut proj.undo).set_name(
+                &mut proj.layers,
+                id,
+                new_name.to_owned(),
+            );
             if ok {
                 proj.mark_dirty();
             }
@@ -238,22 +252,62 @@ pub fn handle(
             ))
         }
         "layer_set_props" => {
+            let parsed_blend = match args.get("blend_mode").and_then(|v| v.as_str()) {
+                Some(bm_str) => match parse_blend_mode(bm_str) {
+                    Ok(bm) => Some(bm),
+                    Err(e) => return Some((ToolCallResult::error(e), false)),
+                },
+                None => None,
+            };
             let proj = store.current_mut();
             let id = match resolve_layer_id(proj, args) {
                 Ok(id) => id,
                 Err(e) => return Some((ToolCallResult::error(e), false)),
             };
+            let Some((before_vis, before_op, before_bm, before_locked)) = proj
+                .layers
+                .layer(id)
+                .map(|l| (l.visible, l.opacity, l.blend, l.locked))
+            else {
+                return Some((ToolCallResult::error("layer not found"), false));
+            };
+
             let mut changed = false;
+            let mut undo_cmds: Vec<Box<dyn Command>> = Vec::new();
             if let Some(vis) = args.get("visible").and_then(|v| v.as_bool()) {
-                changed |= proj.layers.set_visible(id, vis);
+                if proj.layers.set_visible(id, vis) {
+                    changed = true;
+                    undo_cmds.push(Box::new(LayerPropertyCommand::new(
+                        id,
+                        LayerProperty::Visible(before_vis),
+                        LayerProperty::Visible(vis),
+                    )));
+                }
             }
             if let Some(op) = args.get("opacity").and_then(|v| v.as_f64()) {
-                changed |= proj.layers.set_opacity(id, (op as f32).clamp(0.0, 1.0));
+                let clamped_op = (op as f32).clamp(0.0, 1.0);
+                if proj.layers.set_opacity(id, clamped_op) {
+                    changed = true;
+                    let applied = proj
+                        .layers
+                        .layer(id)
+                        .map(|l| l.opacity)
+                        .unwrap_or(clamped_op);
+                    undo_cmds.push(Box::new(LayerPropertyCommand::new(
+                        id,
+                        LayerProperty::Opacity(before_op),
+                        LayerProperty::Opacity(applied),
+                    )));
+                }
             }
-            if let Some(bm_str) = args.get("blend_mode").and_then(|v| v.as_str()) {
-                match parse_blend_mode(bm_str) {
-                    Ok(bm) => changed |= proj.layers.set_blend(id, bm),
-                    Err(e) => return Some((ToolCallResult::error(e), false)),
+            if let Some(bm) = parsed_blend {
+                if proj.layers.set_blend(id, bm) {
+                    changed = true;
+                    undo_cmds.push(Box::new(LayerPropertyCommand::new(
+                        id,
+                        LayerProperty::Blend(before_bm),
+                        LayerProperty::Blend(bm),
+                    )));
                 }
             }
             if let Some(locked) = args.get("locked").and_then(|v| v.as_bool()) {
@@ -261,8 +315,22 @@ pub fn handle(
                     if layer.locked != locked {
                         layer.locked = locked;
                         changed = true;
+                        undo_cmds.push(Box::new(LayerPropertyCommand::new(
+                            id,
+                            LayerProperty::Locked(before_locked),
+                            LayerProperty::Locked(locked),
+                        )));
                     }
                 }
+            }
+            if undo_cmds.len() == 1 {
+                proj.undo.push(undo_cmds.pop().unwrap());
+            } else if undo_cmds.len() > 1 {
+                let mut composite = CompositeCommand::new("Set Layer Properties");
+                for cmd in undo_cmds {
+                    composite.push(cmd);
+                }
+                proj.undo.push(Box::new(composite));
             }
             if changed {
                 proj.mark_dirty();
@@ -289,7 +357,11 @@ pub fn handle(
                 Ok(id) => id,
                 Err(e) => return Some((ToolCallResult::error(e), false)),
             };
-            let ok = proj.layers.reorder(id, new_idx as usize);
+            let ok = LayerStackController::new(&mut proj.undo).move_layer(
+                &mut proj.layers,
+                id,
+                new_idx as usize,
+            );
             if ok {
                 proj.mark_dirty();
             }
@@ -331,6 +403,14 @@ pub fn handle(
             proj.layers.set_visible(new_id, vis);
             proj.layers.set_opacity(new_id, op);
             proj.layers.set_blend(new_id, bm);
+            let insert_pos = proj.layers.len() - 1;
+            let dup_layer_clone = proj
+                .layers
+                .layer(new_id)
+                .expect("just-added duplicate layer must exist")
+                .clone();
+            proj.undo
+                .push(Box::new(LayerAddCommand::new(dup_layer_clone, insert_pos)));
             proj.layers.set_active(new_id);
             proj.mark_dirty();
             Some((
@@ -399,5 +479,209 @@ pub fn handle(
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::color::Color;
+    use crate::core::model::BlendMode;
+    use crate::core::undo::CommandContext;
+
+    fn make_store() -> ProjectStore {
+        let mut s = ProjectStore::default();
+        let _ = s.new_project("LayerUndoTest", 16, 16);
+        s
+    }
+
+    fn call_ok(store: &mut ProjectStore, name: &str, args: Value) -> Value {
+        let (res, _) = handle(store, name, &args).expect("tool handled");
+        assert!(!res.is_error, "tool {name} returned error: {:?}", res.to_value());
+        let val = res.to_value();
+        serde_json::from_str(val["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn undo(store: &mut ProjectStore) -> bool {
+        let proj = store.current_mut();
+        let mut ctx = CommandContext::new(&mut proj.layers, &mut proj.tile_palette);
+        proj.undo.undo(&mut ctx)
+    }
+
+    fn redo(store: &mut ProjectStore) -> bool {
+        let proj = store.current_mut();
+        let mut ctx = CommandContext::new(&mut proj.layers, &mut proj.tile_palette);
+        proj.undo.redo(&mut ctx)
+    }
+
+    #[test]
+    fn layer_crud_and_props_are_all_undoable_and_redoable() {
+        let mut store = make_store();
+        let base_id = store.current().layers.active_layer_id().as_u64();
+
+        // 1. layer_create (activate = false preserves active layer)
+        let created_bg = call_ok(
+            &mut store,
+            "layer_create",
+            json!({ "name": "Passive", "activate": false }),
+        );
+        assert_eq!(created_bg["active"], false);
+        assert_eq!(store.current().layers.active_layer_id().as_u64(), base_id);
+        assert_eq!(store.current().layers.len(), 2);
+        assert!(undo(&mut store));
+        assert_eq!(store.current().layers.len(), 1);
+        assert!(redo(&mut store));
+        assert_eq!(store.current().layers.len(), 2);
+
+        // 2. layer_create (activate = true)
+        let created = call_ok(&mut store, "layer_create", json!({ "name": "Armor" }));
+        let armor_id = created["id"].as_u64().unwrap();
+        assert_eq!(created["active"], true);
+        assert_eq!(store.current().layers.len(), 3);
+
+        // Paint a marker pixel onto Armor so duplicate & delete undo verify pixels too
+        store
+            .current_mut()
+            .layers
+            .layer_mut(LayerId::new(armor_id))
+            .unwrap()
+            .buffer
+            .set_pixel(3, 4, Color::rgb(10, 200, 50));
+
+        // 3. layer_rename -> undo -> redo
+        call_ok(
+            &mut store,
+            "layer_rename",
+            json!({ "layer_id": armor_id, "name": "PlateArmor" }),
+        );
+        assert_eq!(
+            store.current().layers.layer(LayerId::new(armor_id)).unwrap().name,
+            "PlateArmor"
+        );
+        assert!(undo(&mut store));
+        assert_eq!(
+            store.current().layers.layer(LayerId::new(armor_id)).unwrap().name,
+            "Armor"
+        );
+        assert!(redo(&mut store));
+        assert_eq!(
+            store.current().layers.layer(LayerId::new(armor_id)).unwrap().name,
+            "PlateArmor"
+        );
+
+        // 4. layer_set_props (multiple props including locked in a single undo step)
+        call_ok(
+            &mut store,
+            "layer_set_props",
+            json!({
+                "layer_id": armor_id,
+                "visible": false,
+                "opacity": 0.5,
+                "blend_mode": "multiply",
+                "locked": true
+            }),
+        );
+        {
+            let l = store.current().layers.layer(LayerId::new(armor_id)).unwrap();
+            assert!(!l.visible);
+            assert!((l.opacity - 0.5).abs() < 1e-4);
+            assert_eq!(l.blend, BlendMode::Multiply);
+            assert!(l.locked);
+        }
+        assert!(undo(&mut store));
+        {
+            let l = store.current().layers.layer(LayerId::new(armor_id)).unwrap();
+            assert!(l.visible);
+            assert!((l.opacity - 1.0).abs() < 1e-4);
+            assert_eq!(l.blend, BlendMode::Normal);
+            assert!(!l.locked);
+        }
+        assert!(redo(&mut store));
+        {
+            let l = store.current().layers.layer(LayerId::new(armor_id)).unwrap();
+            assert!(!l.visible);
+            assert!((l.opacity - 0.5).abs() < 1e-4);
+            assert_eq!(l.blend, BlendMode::Multiply);
+            assert!(l.locked);
+        }
+
+        // Also test standalone locked toggle undo/redo
+        call_ok(
+            &mut store,
+            "layer_set_props",
+            json!({
+                "layer_id": armor_id,
+                "locked": false
+            }),
+        );
+        assert!(!store.current().layers.layer(LayerId::new(armor_id)).unwrap().locked);
+        assert!(undo(&mut store));
+        assert!(store.current().layers.layer(LayerId::new(armor_id)).unwrap().locked);
+        assert!(redo(&mut store));
+        assert!(!store.current().layers.layer(LayerId::new(armor_id)).unwrap().locked);
+
+        // 5. layer_reorder -> undo -> redo
+        call_ok(
+            &mut store,
+            "layer_reorder",
+            json!({ "layer_id": armor_id, "new_index": 0 }),
+        );
+        assert_eq!(store.current().layers.iter().next().unwrap().id.as_u64(), armor_id);
+        assert!(undo(&mut store));
+        assert_eq!(store.current().layers.iter().last().unwrap().id.as_u64(), armor_id);
+        assert!(redo(&mut store));
+        assert_eq!(store.current().layers.iter().next().unwrap().id.as_u64(), armor_id);
+
+        // 6. layer_duplicate -> undo -> redo (restores duplicated pixels too!)
+        let dup = call_ok(
+            &mut store,
+            "layer_duplicate",
+            json!({ "layer_id": armor_id, "name": "PlateCopy" }),
+        );
+        let dup_id = dup["id"].as_u64().unwrap();
+        assert_eq!(store.current().layers.len(), 4);
+        assert_eq!(
+            store
+                .current()
+                .layers
+                .layer(LayerId::new(dup_id))
+                .unwrap()
+                .buffer
+                .get_pixel(3, 4),
+            Some(Color::rgb(10, 200, 50))
+        );
+        assert!(undo(&mut store));
+        assert_eq!(store.current().layers.len(), 3);
+        assert!(store.current().layers.layer(LayerId::new(dup_id)).is_none());
+        assert!(redo(&mut store));
+        assert_eq!(store.current().layers.len(), 4);
+        assert_eq!(
+            store
+                .current()
+                .layers
+                .layer(LayerId::new(dup_id))
+                .unwrap()
+                .buffer
+                .get_pixel(3, 4),
+            Some(Color::rgb(10, 200, 50))
+        );
+
+        // 7. layer_delete -> undo -> redo
+        call_ok(&mut store, "layer_delete", json!({ "layer_id": dup_id }));
+        assert_eq!(store.current().layers.len(), 3);
+        assert!(undo(&mut store));
+        assert_eq!(store.current().layers.len(), 4);
+        assert_eq!(
+            store
+                .current()
+                .layers
+                .layer(LayerId::new(dup_id))
+                .unwrap()
+                .buffer
+                .get_pixel(3, 4),
+            Some(Color::rgb(10, 200, 50))
+        );
+        assert!(redo(&mut store));
+        assert_eq!(store.current().layers.len(), 3);
     }
 }

@@ -177,6 +177,10 @@ fn is_l_corner_double(buf: &PixelBuffer, x: i32, y: i32, c: Color) -> bool {
     matches_corner && neighbors_remain_8_connected(buf, x, y, c)
 }
 
+pub const MAX_UNIQUE_COLORS_FOR_CONTRAST: usize = 512;
+pub const MAX_LOW_CONTRAST_PAIRS: usize = 256;
+pub const MAX_LINT_DEFECTS_PER_KIND: usize = 4096;
+
 /// Trace ordered 8-connected outer boundary contours via Moore-neighbor tracing
 /// and detect single-pixel jaggy step breaks (`run == 1` flanked by `>= 2` runs
 /// along monotonic horizontal or vertical segments).
@@ -291,12 +295,19 @@ fn detect_jaggies(buf: &PixelBuffer, clamped: Rect2i) -> Vec<[i32; 2]> {
 
             if contour.len() >= 5 {
                 analyze_contour_jaggies(&contour, closed, clamped, &mut flagged);
+                if flagged.len() >= MAX_LINT_DEFECTS_PER_KIND {
+                    break;
+                }
             }
+        }
+        if flagged.len() >= MAX_LINT_DEFECTS_PER_KIND {
+            break;
         }
     }
 
     let mut result: Vec<[i32; 2]> = flagged.into_iter().collect();
     result.sort_by_key(|p| (p[1], p[0]));
+    result.truncate(MAX_LINT_DEFECTS_PER_KIND);
     result
 }
 
@@ -408,6 +419,9 @@ fn analyze_contour_jaggies(
             let b = runs[(idx + 1) % n];
             let c = runs[(idx + 2) % n];
             if check_triplet(a, b, c) {
+                if flagged.len() >= MAX_LINT_DEFECTS_PER_KIND {
+                    return;
+                }
                 flagged.insert([clamped.x + b.single_pt.0, clamped.y + b.single_pt.1]);
             }
         }
@@ -718,7 +732,8 @@ pub fn lint_region(buf: &PixelBuffer, rect: Rect2i, opts: &LintOptions) -> LintR
             let c = pixel_at(buf, x, y);
             if c.a == 0 {
                 // Pinhole: transparent pixel with all 4 cardinal neighbors opaque.
-                if pixel_at(buf, x, y - 1).a > 0
+                if pinholes.len() < MAX_LINT_DEFECTS_PER_KIND
+                    && pixel_at(buf, x, y - 1).a > 0
                     && pixel_at(buf, x, y + 1).a > 0
                     && pixel_at(buf, x - 1, y).a > 0
                     && pixel_at(buf, x + 1, y).a > 0
@@ -748,7 +763,7 @@ pub fn lint_region(buf: &PixelBuffer, rect: Rect2i, opts: &LintOptions) -> LintR
             }
 
             if let Some(ref allowed) = allowed_set {
-                if !allowed.contains(&packed) {
+                if palette_leaks.len() < MAX_LINT_DEFECTS_PER_KIND && !allowed.contains(&packed) {
                     palette_leaks.push([x, y]);
                 }
             }
@@ -771,12 +786,16 @@ pub fn lint_region(buf: &PixelBuffer, rect: Rect2i, opts: &LintOptions) -> LintR
             }
 
             if opaque_nbrs == 0 {
-                exterior_orphans.push([x, y]);
-            } else if same_color_nbrs == 0 {
+                if exterior_orphans.len() < MAX_LINT_DEFECTS_PER_KIND {
+                    exterior_orphans.push([x, y]);
+                }
+            } else if same_color_nbrs == 0
+                && isolated_detail_pixels.len() < MAX_LINT_DEFECTS_PER_KIND
+            {
                 isolated_detail_pixels.push([x, y]);
             }
 
-            if is_l_corner_double(buf, x, y, c) {
+            if doubles.len() < MAX_LINT_DEFECTS_PER_KIND && is_l_corner_double(buf, x, y, c) {
                 doubles.push([x, y]);
             }
         }
@@ -787,29 +806,46 @@ pub fn lint_region(buf: &PixelBuffer, rect: Rect2i, opts: &LintOptions) -> LintR
     let (pillow_shading_warning, pillow_shading_score) =
         detect_pillow_shading(buf, clamped, opaque_pixels, unique_color_list.len());
 
-    // Low-contrast color pairs.
+    // Low-contrast color pairs (bounded O(U^2) over at most MAX_UNIQUE_COLORS_FOR_CONTRAST colors).
     unique_color_list.sort_by_key(|c| c.to_packed());
-    let threshold = if opts.low_contrast_threshold <= 0.0 {
-        0.03
-    } else {
-        opts.low_contrast_threshold
-    };
-    let mut low_contrast_pairs = Vec::new();
-    for i in 0..unique_color_list.len() {
-        for j in (i + 1)..unique_color_list.len() {
-            let ca = unique_color_list[i];
-            let cb = unique_color_list[j];
+    let raw_threshold =
+        if !opts.low_contrast_threshold.is_finite() || opts.low_contrast_threshold <= 0.0 {
+            0.03
+        } else {
+            opts.low_contrast_threshold
+        };
+    let threshold = raw_threshold.clamp(0.0001, 0.25);
+    let compare_colors =
+        &unique_color_list[..unique_color_list.len().min(MAX_UNIQUE_COLORS_FOR_CONTRAST)];
+    let mut low_contrast_pairs = Vec::with_capacity(MAX_LOW_CONTRAST_PAIRS);
+    let mut worst_kept = threshold;
+    for i in 0..compare_colors.len() {
+        for j in (i + 1)..compare_colors.len() {
+            let ca = compare_colors[i];
+            let cb = compare_colors[j];
             let d = oklab_distance(ca, cb);
-            if d < threshold {
+            if d < worst_kept
+                || (low_contrast_pairs.len() < MAX_LOW_CONTRAST_PAIRS && d < threshold)
+            {
                 low_contrast_pairs.push(LowContrastPair {
                     color_a: [ca.r, ca.g, ca.b, ca.a],
                     color_b: [cb.r, cb.g, cb.b, cb.a],
                     oklab_distance: d,
                 });
+                if low_contrast_pairs.len() >= MAX_LOW_CONTRAST_PAIRS * 2 {
+                    low_contrast_pairs
+                        .sort_by(|a, b| a.oklab_distance.total_cmp(&b.oklab_distance));
+                    low_contrast_pairs.truncate(MAX_LOW_CONTRAST_PAIRS);
+                    worst_kept = low_contrast_pairs
+                        .last()
+                        .map(|p| p.oklab_distance)
+                        .unwrap_or(threshold);
+                }
             }
         }
     }
     low_contrast_pairs.sort_by(|a, b| a.oklab_distance.total_cmp(&b.oklab_distance));
+    low_contrast_pairs.truncate(MAX_LOW_CONTRAST_PAIRS);
 
     LintReport {
         rect: [clamped.x, clamped.y, clamped.w, clamped.h],
@@ -1170,5 +1206,44 @@ mod tests {
         assert_eq!(rep.border_clipping.left, 1);
         assert_eq!(rep.border_clipping.bottom, 1);
         assert_eq!(rep.border_clipping.right, 1);
+    }
+
+    #[test]
+    fn lint_caps_low_contrast_pairs_and_defects_on_gradient() {
+        // 64x64 = 4096 unique subtle gradient colors, exceeding MAX_UNIQUE_COLORS_FOR_CONTRAST (512).
+        let mut buf = PixelBuffer::new(64, 64);
+        for y in 0..64 {
+            for x in 0..64 {
+                let idx = y * 64 + x;
+                let r = ((idx >> 8) & 0xF) as u8 * 16;
+                let g = ((idx >> 4) & 0xF) as u8 * 16;
+                let b = (idx & 0xF) as u8 * 16;
+                buf.set_pixel(x, y, Color::rgb(r, g, b));
+            }
+        }
+        let opts = LintOptions {
+            allowed_palette: None,
+            low_contrast_threshold: 10.0,
+        };
+        let rep = lint_region(&buf, Rect2i::new(0, 0, 64, 64), &opts);
+        assert_eq!(rep.unique_colors, 4096);
+        assert!(rep.low_contrast_pairs.len() <= MAX_LOW_CONTRAST_PAIRS);
+        assert_eq!(rep.low_contrast_pairs.len(), MAX_LOW_CONTRAST_PAIRS);
+        for p in &rep.low_contrast_pairs {
+            assert!(p.oklab_distance < 0.25);
+        }
+
+        // Verify per-defect cap on checkerboard pinholes (> 4096).
+        let mut hole_buf = PixelBuffer::new(160, 160);
+        for y in 0..160 {
+            for x in 0..160 {
+                if (x + y) % 2 == 0 {
+                    hole_buf.set_pixel(x, y, Color::WHITE);
+                }
+            }
+        }
+        let hole_rep = lint_region(&hole_buf, Rect2i::new(0, 0, 160, 160), &LintOptions::default());
+        assert!(hole_rep.pinholes.len() <= MAX_LINT_DEFECTS_PER_KIND);
+        assert_eq!(hole_rep.pinholes.len(), MAX_LINT_DEFECTS_PER_KIND);
     }
 }

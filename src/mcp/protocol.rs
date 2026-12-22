@@ -186,6 +186,48 @@ pub struct ResourceContent {
     pub blob: Option<String>,
 }
 
+/// Argument metadata for an MCP prompt exposed via `prompts/list`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptArgument {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub required: bool,
+}
+
+/// Metadata for an MCP prompt exposed via `prompts/list`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptDef {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub arguments: Vec<PromptArgument>,
+}
+
+/// Text content block returned inside a `prompts/get` message.
+#[derive(Clone, Debug, Serialize)]
+pub struct PromptContent {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub text: String,
+}
+
+impl PromptContent {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            kind: "text",
+            text: text.into(),
+        }
+    }
+}
+
+/// Message returned inside a `prompts/get` result.
+#[derive(Clone, Debug, Serialize)]
+pub struct PromptMessage {
+    pub role: &'static str,
+    pub content: PromptContent,
+}
+
 /// Build the standard MCP `initialize` response payload.
 pub fn initialize_result(client_protocol: Option<&str>) -> Value {
     let negotiated = match client_protocol {
@@ -196,7 +238,8 @@ pub fn initialize_result(client_protocol: Option<&str>) -> Value {
         "protocolVersion": negotiated,
         "capabilities": {
             "tools": { "listChanged": false },
-            "resources": { "subscribe": false, "listChanged": false }
+            "resources": { "subscribe": false, "listChanged": false },
+            "prompts": { "listChanged": false }
         },
         "serverInfo": {
             "name": SERVER_NAME,
@@ -223,7 +266,13 @@ pub fn initialize_result(client_protocol: Option<&str>) -> Value {
             "- canvas_perceive: connected components + adjacency graph, Zhang-Suen skeleton/constrictions, and layer-fit overhang/gap audit.\n",
             "- canvas_diagnostic_snapshot: zoom PNG with exact coordinate rulers, pixel grid, component boxes, and lint defect overlays.\n",
             "- canvas_lint & canvas_autofix: detect and safely fix pinholes, exterior orphans, L-corner doubles, jaggies, banding, pillow-shading, and palette leaks.\n",
-            "- edit_component_or_warp: surgical component move/erase/recolor/RotSprite-rotate or palette-pure piecewise anchor warp."
+            "- edit_component_or_warp: surgical component move/erase/recolor/RotSprite-rotate or palette-pure piecewise anchor warp.\n\n",
+            "MULTI-DIRECTION SPRITE & VERIFICATION WORKFLOW:\n",
+            "- Spaced+ruled ASCII & symbols: lock 1-char palette keys via palette_symbols_get/set, then inspect with canvas_inspect_ascii(spaced=true, rulers=true, use_project_symbols=true) for unambiguous coordinates.\n",
+            "- Anatomy & fit measurement: use canvas_silhouette_profile for row widths/spans, canvas_overlay to compare layer overlap/IoU, and landmark_get/set to anchor shared joints and hems across directions.\n",
+            "- Constrained drafting: pass clip_layer_name, max_expand_px, forbid_layer_name, and dry_run on draw_* tools; bootstrap symmetric or adjacent views with region_copy and region_mirror.\n",
+            "- Validation gates: run region_ready_check on every finished direction, canvas_compare for exact/mirror diffs, and anim_consistency_report across all frames.\n",
+            "- Safety & guided plans: save milestones with checkpoint_save/restore, preview 3D massing with render_voxel_guide, and fetch live workflows via prompts/get (dress_all_directions, sprite_direction_loop)."
         )
     })
 }

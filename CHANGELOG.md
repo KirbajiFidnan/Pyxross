@@ -2,6 +2,36 @@
 
 All notable changes to **Pyxross Workshop** are documented in this file.
 
+## [0.9.8] - 2026-12-22
+
+### Added
+- **Spaced & Ruled ASCII Grid Workflow & Sheet-Wide Palette Symbols:**
+  - Extended `canvas_inspect_ascii` with `spaced`, `rulers`, `mode` (`"color"` | `"mask"`), `use_project_symbols`, and `auto_assign_symbols` while preserving legacy defaults.
+  - Added `palette_symbols_get` and `palette_symbols_set` for persistent, digit-free sheet-wide symbol maps with optional semantic labels.
+  - Upgraded `draw_ascii_grid` to parse spaced/ruled `grid` text, `use_project_symbols`, row-range `patch_rows`, and `strict_size` dimension/symbol validation.
+- **Vision, Comparison & Single-Call Region Transforms:**
+  - Added `canvas_silhouette_profile`, text onion-skin `canvas_overlay` (`A`/`B`/`*`/`.`), and `canvas_compare`.
+  - Added single-step undoable `region_copy` (with flip, shift, RotSprite/CleanEdge/Rotxel/nearest rotation, `clear_dst`, constraints, `reject_on_clip`, and `dry_run`) and `region_mirror`.
+- **Constrained Drawing & Dry-Run Preview Across All Draw Tools:**
+  - Wired `EditConstraints` (`clip_layer_name`, `max_expand_px`, `forbid_layer_name`, `alpha_lock`, `palette_lock`), `reject_on_clip`, and `dry_run` preview across all `draw_*` tools.
+- **Cross-Frame Validation, Ready Gate, Checkpoints, Landmarks & Voxel Guide:**
+  - Added `anim_consistency_report` (bbox/centroid/area/palette consistency and exact/silhouette mirror-pair verification) and `region_ready_check` (Chebyshev clip-mask overhang, lint, palette, and progress gate).
+  - Added `landmark_set/get/delete`, `style_guide_set/get`, in-memory named `checkpoint_save/list/restore`, and pure-core 8-direction orthographic `render_voxel_guide` (with optional atomic undoable guide-layer stamping).
+  - Persisted optional `AssistMetadata` (`palette_symbols`, `landmarks`, `style_guide`, `progress`) inside `.pyxross` manifests with full backward compatibility (`FORMAT_VERSION = 8`, `#[serde(default)]`).
+- **MCP `prompts` Capability & Live Workflow `resources`:**
+  - Implemented `prompts/list` and `prompts/get` with `dress_all_directions` and `sprite_direction_loop` guided templates incorporating live project state.
+  - Added read-only resources `pyxross://project/current/palette_symbols`, `pyxross://project/current/style_guide`, and `pyxross://project/current/progress`.
+
+### Fixed
+- **Full Layer Undo/Redo Coverage:** routed `layer_create`, `layer_delete`, `layer_rename`, `layer_set_props` (including `locked`), `layer_reorder`, and `layer_duplicate` through `UndoStack` / `LayerStackController`.
+- **Memory & OOM Hardening Across Core, MCP, Importers, and UI:**
+  - Bounded `UndoStack` by step count (256) and approximate byte budget (512 MiB), shrunk `StrokeSession::finish` and `DeltaRecorder::finish` to tight changed-pixel bounding boxes, and guarded `brush::bresenham_line` and `ChunkManager::mark_dirty` against overflow/aliasing.
+  - Guarded MCP `draw_blit`, `draw_line`/`draw_polygon`/`draw_stroke`, `draw_text`/`core::text`, upscaled PNG previews/snapshots (16.7M px ceiling with automatic scale clamping), `canvas_read_pixels` (`non_transparent_only`), `canvas_silhouette_profile`, `anim_consistency_report` (512 frames), and `ProjectCheckpoint` total memory (256 MiB).
+  - Bounded `assist` primitives/curves, `lint_region` `O(U²)` low-contrast pair search and defect arrays, `ClipMask::build`, and `TransformObject`/`CurveTransform`/`CleanEdge` upper dimensions.
+  - Hardened PNG, Aseprite, Pyxel, ZIP archive, and GIF decoders against oversized headers, overlapping ZIP entries, and decompression bombs with cumulative byte budgets.
+  - Bounded MCP HTTP request/header/chunk line reads, concurrent connections (32), JSON-RPC batch size (64), GUI bridge queue depth (64), and stdio line length (32 MiB).
+  - Eliminated per-frame deep clones in Aseprite/Pyxel import panels, released heavy import/banner/onion buffers and GPU textures on close/completion, downscaled banner picker thumbnails, and serialized portable autosaves one dirty tab at a time.
+
 ## [0.9.7] - 2026-12-20
 
 ### Added

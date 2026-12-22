@@ -1066,6 +1066,10 @@ pub struct GifDecode {
 /// `rgba` is exactly `frame_w × frame_h × 4`. `delay` is converted from the
 /// GIF centisecond time unit to milliseconds. An empty animation (and a
 /// zero-sized canvas) is an error.
+const MAX_GIF_DIMENSION: u32 = 8_192;
+const MAX_GIF_FRAMES: usize = 4_096;
+const MAX_GIF_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+
 pub fn decode_gif(bytes: &[u8]) -> Result<GifDecode, GifError> {
     let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
         .map_err(|e| GifError::Decode(format!("gif decode error: {e}")))?;
@@ -1073,26 +1077,53 @@ pub fn decode_gif(bytes: &[u8]) -> Result<GifDecode, GifError> {
     if frame_w == 0 || frame_h == 0 {
         return Err(GifError::Decode("gif frame size is zero".to_string()));
     }
-    let frames = decoder
-        .into_frames()
-        .collect_frames()
-        .map_err(|e| GifError::Decode(format!("gif decode error: {e}")))?;
-    if frames.is_empty() {
-        return Err(GifError::Decode("gif contains no frames".to_string()));
+    if frame_w > MAX_GIF_DIMENSION || frame_h > MAX_GIF_DIMENSION {
+        return Err(GifError::Decode(format!(
+            "gif dimensions {frame_w}x{frame_h} exceed maximum {MAX_GIF_DIMENSION}x{MAX_GIF_DIMENSION}"
+        )));
+    }
+    let frame_rgba_bytes = (frame_w as usize)
+        .checked_mul(frame_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| GifError::Decode("gif frame dimensions overflow byte count".to_string()))?;
+    if frame_rgba_bytes > MAX_GIF_TOTAL_BYTES {
+        return Err(GifError::Decode(format!(
+            "gif frame size {frame_rgba_bytes} exceeds maximum {MAX_GIF_TOTAL_BYTES}"
+        )));
     }
 
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let buffer = frame.buffer();
+    let mut out = Vec::new();
+    let mut total_bytes: usize = 0;
+    for frame_res in decoder.into_frames() {
+        if out.len() >= MAX_GIF_FRAMES {
+            return Err(GifError::Decode(format!(
+                "gif frame count exceeds maximum {MAX_GIF_FRAMES}"
+            )));
+        }
+        let next_total = total_bytes
+            .checked_add(frame_rgba_bytes)
+            .filter(|&t| t <= MAX_GIF_TOTAL_BYTES)
+            .ok_or_else(|| {
+                GifError::Decode(format!(
+                    "gif total decoded size exceeds maximum {MAX_GIF_TOTAL_BYTES}"
+                ))
+            })?;
+        let frame = frame_res.map_err(|e| GifError::Decode(format!("gif decode error: {e}")))?;
+        let duration: std::time::Duration = frame.delay().into();
+        let buffer = frame.into_buffer();
         debug_assert_eq!(buffer.width(), frame_w);
         debug_assert_eq!(buffer.height(), frame_h);
-        debug_assert_eq!(buffer.len(), frame_w as usize * frame_h as usize * 4);
-        let duration: std::time::Duration = frame.delay().into();
+        debug_assert_eq!(buffer.len(), frame_rgba_bytes);
+        total_bytes = next_total;
         out.push(GifFrameData {
-            rgba: buffer.as_raw().clone(),
+            rgba: buffer.into_raw(),
             delay_ms: duration.as_millis() as u32,
         });
     }
+    if out.is_empty() {
+        return Err(GifError::Decode("gif contains no frames".to_string()));
+    }
+
     Ok(GifDecode {
         frame_w,
         frame_h,
@@ -1327,6 +1358,7 @@ mod tests {
             editor: EditorSettings {
                 autosave_interval_min: 7,
             },
+            assist: crate::core::assist::workflow::AssistMetadata::default(),
         }
     }
 
@@ -2317,6 +2349,60 @@ mod tests {
         .unwrap();
         assert!(decode_gif(&gif).is_ok());
         assert!(decode_gif(&[]).is_err());
+    }
+
+    #[test]
+    fn decode_gif_rejects_oversized_dimensions_and_excessive_frames() {
+        // Minimal GIF89a with logical screen dimensions 8193 x 1 (> MAX_GIF_DIMENSION).
+        let mut wide_gif = Vec::new();
+        wide_gif.extend_from_slice(b"GIF89a");
+        wide_gif.extend_from_slice(&8193u16.to_le_bytes());
+        wide_gif.extend_from_slice(&1u16.to_le_bytes());
+        wide_gif.extend_from_slice(&[0x80, 0x00, 0x00]); // 2-color GCT
+        wide_gif.extend_from_slice(&[0, 0, 0, 255, 255, 255]); // 2 RGB entries
+        wide_gif.push(0x3B); // trailer
+        assert!(matches!(decode_gif(&wide_gif), Err(GifError::Decode(_))));
+
+        // Excessive frames: 4097 1x1 frames (> MAX_GIF_FRAMES = 4096).
+        let single_frame = GifFrameInput {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 0, 255],
+            delay_ms: 10,
+        };
+        let frames: Vec<GifFrameInput> = (0..=MAX_GIF_FRAMES).map(|_| GifFrameInput {
+            width: single_frame.width,
+            height: single_frame.height,
+            rgba: single_frame.rgba.clone(),
+            delay_ms: single_frame.delay_ms,
+        }).collect();
+        let too_many_frames_gif = encode_gif(&frames).unwrap();
+        assert!(matches!(
+            decode_gif(&too_many_frames_gif),
+            Err(GifError::Decode(_))
+        ));
+
+        // Total decoded RGBA bytes exceeding MAX_GIF_TOTAL_BYTES (512 MiB):
+        // 8192 x 8192 logical screen (256 MiB per composited frame) with 3 tiny
+        // 1x1 sub-frames => 768 MiB > 512 MiB, caught on frame 3.
+        let mut total_bomb_gif = Vec::new();
+        total_bomb_gif.extend_from_slice(b"GIF89a");
+        total_bomb_gif.extend_from_slice(&8192u16.to_le_bytes());
+        total_bomb_gif.extend_from_slice(&8192u16.to_le_bytes());
+        total_bomb_gif.extend_from_slice(&[0x80, 0x00, 0x00]); // 2-color GCT
+        total_bomb_gif.extend_from_slice(&[0, 0, 0, 255, 255, 255]); // 2 RGB entries
+        for _ in 0..3 {
+            total_bomb_gif.push(0x2C); // Image Descriptor
+            total_bomb_gif.extend_from_slice(&0u16.to_le_bytes()); // left
+            total_bomb_gif.extend_from_slice(&0u16.to_le_bytes()); // top
+            total_bomb_gif.extend_from_slice(&1u16.to_le_bytes()); // width = 1
+            total_bomb_gif.extend_from_slice(&1u16.to_le_bytes()); // height = 1
+            total_bomb_gif.push(0x00); // no local color table
+            total_bomb_gif.push(0x02); // LZW minimum code size
+            total_bomb_gif.extend_from_slice(&[0x02, 0x44, 0x01, 0x00]); // 1-pixel LZW block + terminator
+        }
+        total_bomb_gif.push(0x3B); // trailer
+        assert!(matches!(decode_gif(&total_bomb_gif), Err(GifError::Decode(_))));
     }
 
     #[test]

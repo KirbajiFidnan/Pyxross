@@ -650,12 +650,21 @@ struct Palette {
     sentinel: u32,
 }
 
+const MAX_CLEAN_EDGE_PIXELS: usize = 67_108_864;
+
 impl Palette {
     /// Collect the distinct source colours (first-seen order, deterministic)
     /// and index every pixel. The transparent `[0,0,0,0]` sentinel is always
     /// inserted so out-of-grid samples have a valid index.
     fn build(src: &[u8], w: usize, h: usize) -> Option<Palette> {
         let pixels = w.checked_mul(h)?;
+        if pixels == 0 || pixels > MAX_CLEAN_EDGE_PIXELS {
+            return None;
+        }
+        let needed_bytes = pixels.checked_mul(BYTES_PER_PIXEL)?;
+        if src.len() < needed_bytes {
+            return None;
+        }
         let mut colors: Vec<Rgba> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
         indices.try_reserve_exact(pixels).ok()?;
@@ -2486,5 +2495,13 @@ pub(crate) mod tests {
             buf.len(),
             rout.len()
         );
+    }
+
+    #[test]
+    fn palette_build_guards_overflow_and_oversized_dims() {
+        assert!(Palette::build(&[0; 16], usize::MAX, 2).is_none());
+        assert!(Palette::build(&[0; 16], 16_384, 16_384).is_none());
+        assert!(Palette::build(&[0; 4], 2, 2).is_none());
+        assert!(Palette::build(&[0; 16], 2, 2).is_some());
     }
 }

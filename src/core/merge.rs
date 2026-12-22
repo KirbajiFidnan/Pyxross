@@ -11,7 +11,7 @@ use std::any::Any;
 use crate::core::layer_commands::LayerStackController;
 use crate::core::model::composite_over;
 use crate::core::model::{Layer, LayerId, LayerStack};
-use crate::core::undo::{Command, CommandContext};
+use crate::core::undo::{approx_layer_bytes, Command, CommandContext};
 
 /// Undoable "merge down": composites `top` over `bottom_id` and removes `top`.
 ///
@@ -33,6 +33,19 @@ pub struct MergeDownCommand {
 impl Command for MergeDownCommand {
     fn name(&self) -> &str {
         "Merge Down"
+    }
+
+    fn approx_bytes(&self) -> usize {
+        let tree_bytes = self
+            .before
+            .len()
+            .saturating_add(self.after.len())
+            .saturating_mul(std::mem::size_of::<(LayerId, Option<LayerId>)>());
+        std::mem::size_of::<Self>()
+            .saturating_add(approx_layer_bytes(&self.top))
+            .saturating_add(approx_layer_bytes(&self.bottom_before))
+            .saturating_add(approx_layer_bytes(&self.bottom_after))
+            .saturating_add(tree_bytes)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -324,5 +337,20 @@ mod tests {
         );
         assert!(layers.layer(top).is_some());
         assert_eq!(layers.active_layer_id(), top);
+    }
+
+    #[test]
+    fn merge_down_command_approx_bytes_includes_owned_layers() {
+        let mut layers = LayerStack::new(64, 64);
+        let top = layers.add_layer("Top");
+        let mut stack = UndoStack::new();
+        let mut ctl = LayerStackController::new(&mut stack);
+        assert!(ctl.merge_down(&mut layers, top));
+        let expected_pixels = 3 * 64 * 64 * 4;
+        assert!(
+            stack.approx_bytes() > expected_pixels,
+            "expected approx_bytes ({}) > {expected_pixels}",
+            stack.approx_bytes()
+        );
     }
 }

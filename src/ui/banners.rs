@@ -129,6 +129,9 @@ pub fn find_banner(spec: &str) -> Option<BannerEntry> {
     scan_banners().into_iter().find(|entry| entry.name == spec)
 }
 
+/// Maximum pixel width uploaded to GPU for banner picker list thumbnails.
+pub const BANNER_THUMB_MAX_WIDTH: u32 = 512;
+
 /// Decodes an image file into an RGBA [`egui::ColorImage`] and returns `[w, h]`.
 pub fn load_banner_image(path: &Path) -> Result<(egui::ColorImage, [u32; 2]), String> {
     let img = image::open(path).map_err(|e| format!("Failed to open banner: {e}"))?;
@@ -137,6 +140,41 @@ pub fn load_banner_image(path: &Path) -> Result<(egui::ColorImage, [u32; 2]), St
     let color_image =
         egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
     Ok((color_image, [w, h]))
+}
+
+/// Decodes a banner image for picker thumbnail display, downscaling images wider
+/// than `max_width` while returning the original `[orig_w, orig_h]` metadata so
+/// UI aspect ratio and dimension readouts remain unchanged.
+pub fn load_banner_thumbnail(
+    path: &Path,
+    max_width: u32,
+) -> Result<(egui::ColorImage, [u32; 2]), String> {
+    let img = image::open(path).map_err(|e| format!("Failed to open banner: {e}"))?;
+    let rgba = img.to_rgba8();
+    let (orig_w, orig_h) = rgba.dimensions();
+    if max_width > 0 && orig_w > max_width {
+        let thumb_w = max_width;
+        let thumb_h = ((u64::from(orig_h) * u64::from(max_width) + u64::from(orig_w) / 2)
+            / u64::from(orig_w))
+        .max(1) as u32;
+        let resized = image::imageops::resize(
+            &rgba,
+            thumb_w,
+            thumb_h,
+            image::imageops::FilterType::Nearest,
+        );
+        let color_image = egui::ColorImage::from_rgba_unmultiplied(
+            [thumb_w as usize, thumb_h as usize],
+            resized.as_raw(),
+        );
+        Ok((color_image, [orig_w, orig_h]))
+    } else {
+        let color_image = egui::ColorImage::from_rgba_unmultiplied(
+            [orig_w as usize, orig_h as usize],
+            rgba.as_raw(),
+        );
+        Ok((color_image, [orig_w, orig_h]))
+    }
 }
 
 #[cfg(test)]
@@ -156,6 +194,32 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].name, "a_banner.PNG");
         assert_eq!(entries[1].name, "z_banner.png");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_banner_thumbnail_downscales_wide_images_and_preserves_original_dimensions() {
+        let dir = std::env::temp_dir().join(format!("pyx_banner_thumb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let wide_path = dir.join("wide.png");
+        let wide = image::RgbaImage::from_pixel(1600, 200, image::Rgba([10, 20, 30, 255]));
+        wide.save(&wide_path).unwrap();
+
+        let (thumb, orig_size) = load_banner_thumbnail(&wide_path, BANNER_THUMB_MAX_WIDTH).unwrap();
+        assert_eq!(orig_size, [1600, 200]);
+        assert_eq!(thumb.size, [512, 64]);
+
+        let small_path = dir.join("small.png");
+        let small = image::RgbaImage::from_pixel(320, 40, image::Rgba([40, 50, 60, 255]));
+        small.save(&small_path).unwrap();
+
+        let (small_thumb, small_orig) =
+            load_banner_thumbnail(&small_path, BANNER_THUMB_MAX_WIDTH).unwrap();
+        assert_eq!(small_orig, [320, 40]);
+        assert_eq!(small_thumb.size, [320, 40]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

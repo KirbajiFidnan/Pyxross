@@ -25,7 +25,7 @@ use crate::core::model::{BlendMode, Layer, LayerId, LayerStack};
 use crate::core::tilemap::TilePalette;
 use crate::core::transform::LayerCommit;
 use crate::core::undo::{
-    Command, CommandContext, CompositeCommand, DeltaRecorder, UndoStack,
+    approx_layer_bytes, Command, CommandContext, CompositeCommand, DeltaRecorder, UndoStack,
 };
 
 // ---------------------------------------------------------------------------
@@ -39,6 +39,7 @@ pub enum LayerProperty {
     Opacity(f32),
     Blend(BlendMode),
     Rename(String),
+    Locked(bool),
 }
 
 impl LayerProperty {
@@ -48,6 +49,16 @@ impl LayerProperty {
             LayerProperty::Opacity(o) => layers.set_opacity(id, o),
             LayerProperty::Blend(b) => layers.set_blend(id, b),
             LayerProperty::Rename(name) => layers.set_name(id, &name),
+            LayerProperty::Locked(locked) => {
+                let Some(layer) = layers.layer_mut(id) else {
+                    return false;
+                };
+                if layer.locked == locked {
+                    return false;
+                }
+                layer.locked = locked;
+                true
+            }
         }
     }
 }
@@ -78,6 +89,10 @@ impl LayerAddCommand {
 impl Command for LayerAddCommand {
     fn name(&self) -> &str {
         "Add Layer"
+    }
+
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(approx_layer_bytes(&self.layer))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -139,6 +154,10 @@ impl LayerRemoveCommand {
 impl Command for LayerRemoveCommand {
     fn name(&self) -> &str {
         "Remove Layer"
+    }
+
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(approx_layer_bytes(&self.layer))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -291,6 +310,7 @@ impl Command for LayerPropertyCommand {
             LayerProperty::Opacity(_) => "Set Opacity",
             LayerProperty::Blend(_) => "Set Blend",
             LayerProperty::Rename(_) => "Rename Layer",
+            LayerProperty::Locked(_) => "Set Locked",
         }
     }
 
@@ -516,6 +536,29 @@ impl<'a> LayerStackController<'a> {
             id,
             LayerProperty::Rename(old),
             LayerProperty::Rename(name),
+        )));
+        true
+    }
+
+    /// Sets the layer lock state and pushes an undoable "Set Locked" command.
+    /// Returns `false` on unknown id or no-op.
+    pub fn set_locked(&mut self, layers: &mut LayerStack, id: LayerId, locked: bool) -> bool {
+        let Some(layer) = layers.layer(id) else {
+            return false;
+        };
+        let before = layer.locked;
+        if before == locked {
+            return false;
+        }
+        if let Some(layer_mut) = layers.layer_mut(id) {
+            layer_mut.locked = locked;
+        } else {
+            return false;
+        }
+        self.stack.push(Box::new(LayerPropertyCommand::new(
+            id,
+            LayerProperty::Locked(before),
+            LayerProperty::Locked(locked),
         )));
         true
     }
@@ -1159,6 +1202,28 @@ mod tests {
         assert!(ctl.set_visible(&mut layers, id, false));
         assert!(ctl.set_opacity_coalesced(&mut layers, id, 0.5));
         assert_eq!(ctl.undo_len(), 2);
+    }
+
+    #[test]
+    fn set_locked_undo_and_redo() {
+        let mut layers = LayerStack::new(2, 2);
+        let id = layers.active_layer_id();
+        let mut stack = UndoStack::new();
+        let mut ctl = LayerStackController::new(&mut stack);
+
+        assert!(!layers.layer(id).unwrap().locked);
+        assert!(!ctl.set_locked(&mut layers, id, false));
+        assert_eq!(ctl.undo_len(), 0);
+
+        assert!(ctl.set_locked(&mut layers, id, true));
+        assert!(layers.layer(id).unwrap().locked);
+        assert_eq!(ctl.undo_len(), 1);
+
+        assert!(ctl.undo(&mut layers));
+        assert!(!layers.layer(id).unwrap().locked);
+
+        assert!(ctl.redo(&mut layers));
+        assert!(layers.layer(id).unwrap().locked);
     }
 
     #[test]
@@ -1829,5 +1894,24 @@ mod tests {
             "unselected pixel inside transform bbox must NOT be erased on undo"
         );
         assert_eq!(layers.active_layer().buffer.as_bytes(), &original[..]);
+    }
+
+    #[test]
+    fn layer_add_and_remove_approx_bytes_reflect_pixel_buffers() {
+        let mut layers = LayerStack::new(64, 64);
+        let mut stack = UndoStack::new();
+        let single_buf = 64 * 64 * 4;
+
+        let added = {
+            let mut ctl = LayerStackController::new(&mut stack);
+            ctl.add_layer(&mut layers, "Extra").unwrap()
+        };
+        assert!(stack.approx_bytes() > single_buf);
+
+        {
+            let mut ctl = LayerStackController::new(&mut stack);
+            assert!(ctl.remove_layer(&mut layers, added));
+        }
+        assert!(stack.approx_bytes() > 2 * single_buf);
     }
 }

@@ -11,7 +11,11 @@
 //! No external dependencies: CRC-32 uses a local const lookup table. ZIP64 is
 //! deliberately unsupported (archives are limited to 4 GiB / 65535 entries).
 
+use std::collections::BTreeMap;
 use std::fmt;
+
+/// Cumulative decoded payload limit enforced during [`unpack`] (512 MiB).
+const MAX_ARCHIVE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Errors produced by the archive codec.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,11 +332,22 @@ pub fn unpack(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ArchiveError> {
         p += 46 + name_len + extra_len + comment_len;
     }
 
-    // Declared payload across all entries must fit ZIP32.
-    check_total(list.iter().map(|e| e.usize_ as u64).sum())?;
+    // Declared payload across all entries must fit both ZIP32 and the
+    // cumulative unpack budget (512 MiB) before allocating output buffers.
+    let mut total_payload: u64 = 0;
+    for e in &list {
+        total_payload = total_payload
+            .checked_add(e.usize_ as u64)
+            .ok_or(ArchiveError::TooLarge)?;
+        if total_payload > MAX_ARCHIVE_TOTAL_BYTES {
+            return Err(ArchiveError::TooLarge);
+        }
+    }
+    check_total(total_payload)?;
 
-    // Extract, verifying each local header and checksum.
+    // Extract, verifying each local header, non-overlapping ranges, and checksum.
     let mut out: Vec<(String, Vec<u8>)> = Vec::with_capacity(list.len());
+    let mut seen_ranges: BTreeMap<u64, u64> = BTreeMap::new();
     for e in list {
         if e.csize != e.usize_ {
             return Err(ArchiveError::Truncated); // method 0 must store equal sizes
@@ -366,6 +381,18 @@ pub fn unpack(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ArchiveError> {
             // declaration / declared too large).
             return Err(ArchiveError::TooLarge);
         }
+        let entry_start = e.lho as u64;
+        if let Some((_, &prev_end)) = seen_ranges.range(..=entry_start).next_back() {
+            if prev_end > entry_start {
+                return Err(ArchiveError::Truncated);
+            }
+        }
+        if let Some((&next_start, _)) = seen_ranges.range(entry_start..).next() {
+            if data_end > next_start {
+                return Err(ArchiveError::Truncated);
+            }
+        }
+        seen_ranges.insert(entry_start, data_end);
         let data = &bytes[data_start as usize..data_end as usize];
         if crc32(data) != e.crc {
             return Err(ArchiveError::CrcMismatch(e.name));
@@ -627,5 +654,67 @@ mod tests {
             .unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(status.success(), "external `unzip -t` must accept the archive");
+    }
+
+    #[test]
+    fn duplicate_and_overlapping_cd_entries_are_rejected() {
+        // Build a single-entry archive and clone its CD record N times pointing
+        // to the same local header at offset 0.
+        fn duplicate_cd_zip(payload: &[u8], copies: u16) -> Vec<u8> {
+            let single = pack(&[("a.bin", payload)]).unwrap();
+            let eocd = find_eocd(&single).unwrap();
+            let cd_offset = read_u32(&single, eocd + 16) as usize;
+            let cd_record = &single[cd_offset..eocd];
+            let mut out = single[..cd_offset].to_vec();
+            for _ in 0..copies {
+                out.extend_from_slice(cd_record);
+            }
+            let new_cd_size = (out.len() - cd_offset) as u32;
+            push_u32(&mut out, 0x0605_4b50);
+            push_u16(&mut out, 0);
+            push_u16(&mut out, 0);
+            push_u16(&mut out, copies);
+            push_u16(&mut out, copies);
+            push_u32(&mut out, new_cd_size);
+            push_u32(&mut out, cd_offset as u32);
+            push_u16(&mut out, 0);
+            out
+        }
+
+        // Small duplicate entries (total < 512 MiB) must still fail on overlap.
+        let small_dup = duplicate_cd_zip(b"hello", 2);
+        assert_eq!(unpack(&small_dup), Err(ArchiveError::Truncated));
+
+        // Overlapping (non-identical) local header byte ranges must also fail:
+        // Embed a second valid local header inside entry 0's payload and point
+        // CD entry 1 at that nested offset.
+        let inner = pack(&[("b.bin", b"hi")]).unwrap();
+        let inner_eocd = find_eocd(&inner).unwrap();
+        let inner_cd_off = read_u32(&inner, inner_eocd + 16) as usize;
+        let inner_local = &inner[..inner_cd_off];
+        let outer = pack(&[("a.bin", inner_local)]).unwrap();
+        let outer_eocd = find_eocd(&outer).unwrap();
+        let outer_cd_off = read_u32(&outer, outer_eocd + 16) as usize;
+        let mut overlap = outer[..outer_eocd].to_vec();
+        let mut second_cd = inner[inner_cd_off..inner_eocd].to_vec();
+        // Entry 0's payload starts at LFH(30) + "a.bin"(5) = 35.
+        second_cd[42..46].copy_from_slice(&35u32.to_le_bytes());
+        overlap.extend_from_slice(&second_cd);
+        let new_cd_size = (overlap.len() - outer_cd_off) as u32;
+        push_u32(&mut overlap, 0x0605_4b50);
+        push_u16(&mut overlap, 0);
+        push_u16(&mut overlap, 0);
+        push_u16(&mut overlap, 2);
+        push_u16(&mut overlap, 2);
+        push_u32(&mut overlap, new_cd_size);
+        push_u32(&mut overlap, outer_cd_off as u32);
+        push_u16(&mut overlap, 0);
+        assert_eq!(unpack(&overlap), Err(ArchiveError::Truncated));
+
+        // 1 MiB payload referenced 600 times (600 MiB > 512 MiB) must fail cleanly
+        // with TooLarge before allocating 600 MiB.
+        let one_mib = vec![0xABu8; 1024 * 1024];
+        let bomb_dup = duplicate_cd_zip(&one_mib, 600);
+        assert_eq!(unpack(&bomb_dup), Err(ArchiveError::TooLarge));
     }
 }

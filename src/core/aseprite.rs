@@ -29,6 +29,9 @@ use crate::core::tilemap::{TilePalette, TileSize};
 const MAX_PALETTE_COLORS: usize = 65_536;
 /// Upper bound on decompressed zlib payload bytes for a single cel or tileset.
 const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+/// Cumulative decoded memory budget across all cels, tilesets, linked-cel
+/// expansions, and layer sheet buffers (512 MiB).
+const MAX_ASEPRITE_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AsepriteLayoutMode {
@@ -209,16 +212,18 @@ struct DecodedTileset {
     rgba: Vec<u8>,
 }
 
-fn read_zlib_bounded(compressed: &[u8], context: &str) -> Result<Vec<u8>, String> {
-    let mut dec = ZlibDecoder::new(compressed).take((MAX_DECOMPRESSED_BYTES as u64) + 1);
+fn read_zlib_bounded(
+    compressed: &[u8],
+    context: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let limit = MAX_DECOMPRESSED_BYTES.min(max_bytes);
+    let mut dec = ZlibDecoder::new(compressed).take((limit as u64) + 1);
     let mut raw = Vec::new();
     dec.read_to_end(&mut raw)
         .map_err(|e| format!("Failed to decompress {context}: {e}"))?;
-    if raw.len() > MAX_DECOMPRESSED_BYTES {
-        return Err(format!(
-            "Decompressed {context} exceeds {} byte limit",
-            MAX_DECOMPRESSED_BYTES
-        ));
+    if raw.len() > limit {
+        return Err(format!("Decompressed {context} exceeds {limit} byte limit"));
     }
     Ok(raw)
 }
@@ -254,12 +259,13 @@ pub fn parse_aseprite_bytes(bytes: &[u8]) -> Result<ParsedAseprite, String> {
     cur.skip(94)?; // pixel ratio, grid, reserved to 128
 
     let mut layers: Vec<AsepriteLayerInfo> = Vec::new();
-    let mut raw_frames: Vec<RawFrame> = Vec::with_capacity(frame_count);
+    let mut raw_frames: Vec<RawFrame> = Vec::with_capacity(frame_count.min(1024));
     let mut tags: Vec<AsepriteTag> = Vec::new();
     let mut raw_tilesets: HashMap<u32, RawTileset> = HashMap::new();
     let mut pal_rgba: Vec<[u8; 4]> = Vec::new();
     let mut has_new_palette = false;
     let mut has_old_palette = false;
+    let mut total_raw_bytes: usize = 0;
 
     for frame_idx in 0..frame_count {
         if cur.remaining() < 16 {
@@ -364,6 +370,13 @@ pub fn parse_aseprite_bytes(bytes: &[u8]) -> Result<ParsedAseprite, String> {
                             let cw = cc.read_u16()? as usize;
                             let ch = cc.read_u16()? as usize;
                             let raw = cc.read_bytes(cc.remaining())?.to_vec();
+                            total_raw_bytes = total_raw_bytes
+                                .checked_add(raw.len())
+                                .filter(|&n| n <= MAX_ASEPRITE_TOTAL_BYTES)
+                                .ok_or_else(|| {
+                                    "Aseprite cumulative raw cel data exceeds safety limit"
+                                        .to_owned()
+                                })?;
                             cels.push(RawCel {
                                 layer_index,
                                 x,
@@ -389,7 +402,15 @@ pub fn parse_aseprite_bytes(bytes: &[u8]) -> Result<ParsedAseprite, String> {
                             let cw = cc.read_u16()? as usize;
                             let ch = cc.read_u16()? as usize;
                             let compressed = cc.read_bytes(cc.remaining())?;
-                            let raw = read_zlib_bounded(compressed, "cel")?;
+                            let remaining = MAX_ASEPRITE_TOTAL_BYTES.saturating_sub(total_raw_bytes);
+                            let raw = read_zlib_bounded(compressed, "cel", remaining)?;
+                            total_raw_bytes = total_raw_bytes
+                                .checked_add(raw.len())
+                                .filter(|&n| n <= MAX_ASEPRITE_TOTAL_BYTES)
+                                .ok_or_else(|| {
+                                    "Aseprite cumulative raw cel data exceeds safety limit"
+                                        .to_owned()
+                                })?;
                             cels.push(RawCel {
                                 layer_index,
                                 x,
@@ -410,7 +431,15 @@ pub fn parse_aseprite_bytes(bytes: &[u8]) -> Result<ParsedAseprite, String> {
                             let mask_diag = cc.read_u32()?;
                             cc.skip(10)?; // reserved
                             let compressed = cc.read_bytes(cc.remaining())?;
-                            let raw = read_zlib_bounded(compressed, "tilemap cel")?;
+                            let remaining = MAX_ASEPRITE_TOTAL_BYTES.saturating_sub(total_raw_bytes);
+                            let raw = read_zlib_bounded(compressed, "tilemap cel", remaining)?;
+                            total_raw_bytes = total_raw_bytes
+                                .checked_add(raw.len())
+                                .filter(|&n| n <= MAX_ASEPRITE_TOTAL_BYTES)
+                                .ok_or_else(|| {
+                                    "Aseprite cumulative raw cel data exceeds safety limit"
+                                        .to_owned()
+                                })?;
                             cels.push(RawCel {
                                 layer_index,
                                 x,
@@ -565,7 +594,15 @@ pub fn parse_aseprite_bytes(bytes: &[u8]) -> Result<ParsedAseprite, String> {
                         if (ts_flags & 2) != 0 && cc.remaining() >= 4 {
                             let comp_len = cc.read_u32()? as usize;
                             let comp = cc.read_bytes(comp_len.min(cc.remaining()))?;
-                            let raw_pixels = read_zlib_bounded(comp, "tileset")?;
+                            let remaining = MAX_ASEPRITE_TOTAL_BYTES.saturating_sub(total_raw_bytes);
+                            let raw_pixels = read_zlib_bounded(comp, "tileset", remaining)?;
+                            total_raw_bytes = total_raw_bytes
+                                .checked_add(raw_pixels.len())
+                                .filter(|&n| n <= MAX_ASEPRITE_TOTAL_BYTES)
+                                .ok_or_else(|| {
+                                    "Aseprite cumulative raw tileset data exceeds safety limit"
+                                        .to_owned()
+                                })?;
                             raw_tilesets.insert(
                                 id,
                                 RawTileset {
@@ -604,10 +641,16 @@ pub fn parse_aseprite_bytes(bytes: &[u8]) -> Result<ParsedAseprite, String> {
         });
     }
 
-    // Pass 2: decode tilesets and cels using the final resolved palette and layer metadata.
+    // Pass 2: decode tilesets and cels using the final resolved palette and layer metadata,
+    // enforcing a cumulative decoded memory budget across tilesets, cels, and linked cels.
+    let mut total_decoded_bytes: usize = 0;
     let mut decoded_tilesets: HashMap<u32, DecodedTileset> = HashMap::new();
     for (id, rts) in raw_tilesets {
-        let total_h = rts.tile_h.saturating_mul(rts.tile_count);
+        let total_h = rts
+            .tile_h
+            .checked_mul(rts.tile_count)
+            .ok_or_else(|| "Aseprite tileset dimensions overflow".to_owned())?;
+        let remaining = MAX_ASEPRITE_TOTAL_BYTES.saturating_sub(total_decoded_bytes);
         let rgba = decode_cel_pixels(
             &rts.raw_pixels,
             rts.tile_w,
@@ -616,7 +659,12 @@ pub fn parse_aseprite_bytes(bytes: &[u8]) -> Result<ParsedAseprite, String> {
             transparent_idx,
             false,
             &pal_rgba,
+            remaining,
         )?;
+        total_decoded_bytes = total_decoded_bytes
+            .checked_add(rgba.len())
+            .filter(|&n| n <= MAX_ASEPRITE_TOTAL_BYTES)
+            .ok_or_else(|| "Aseprite decoded memory budget exceeded".to_owned())?;
         decoded_tilesets.insert(
             id,
             DecodedTileset {
@@ -628,7 +676,7 @@ pub fn parse_aseprite_bytes(bytes: &[u8]) -> Result<ParsedAseprite, String> {
         );
     }
 
-    let mut frames: Vec<AsepriteFrame> = Vec::with_capacity(raw_frames.len());
+    let mut frames: Vec<AsepriteFrame> = Vec::with_capacity(raw_frames.len().min(1024));
     for rf in raw_frames {
         let mut cels: Vec<AsepriteCel> = Vec::with_capacity(rf.cels.len());
         for rc in rf.cels {
@@ -637,6 +685,7 @@ pub fn parse_aseprite_bytes(bytes: &[u8]) -> Result<ParsedAseprite, String> {
                 .is_some_and(|l| l.is_background);
             match rc.kind {
                 RawCelKind::Image { w, h, raw } => {
+                    let remaining = MAX_ASEPRITE_TOTAL_BYTES.saturating_sub(total_decoded_bytes);
                     let rgba = decode_cel_pixels(
                         &raw,
                         w,
@@ -645,7 +694,12 @@ pub fn parse_aseprite_bytes(bytes: &[u8]) -> Result<ParsedAseprite, String> {
                         transparent_idx,
                         is_bg,
                         &pal_rgba,
+                        remaining,
                     )?;
+                    total_decoded_bytes = total_decoded_bytes
+                        .checked_add(rgba.len())
+                        .filter(|&n| n <= MAX_ASEPRITE_TOTAL_BYTES)
+                        .ok_or_else(|| "Aseprite decoded memory budget exceeded".to_owned())?;
                     cels.push(AsepriteCel {
                         layer_index: rc.layer_index,
                         x: rc.x,
@@ -662,6 +716,15 @@ pub fn parse_aseprite_bytes(bytes: &[u8]) -> Result<ParsedAseprite, String> {
                         .get(linked_frame)
                         .and_then(|f| f.cels.iter().find(|c| c.layer_index == rc.layer_index))
                     {
+                        total_decoded_bytes = total_decoded_bytes
+                            .checked_add(src_cel.rgba.len())
+                            .filter(|&n| n <= MAX_ASEPRITE_TOTAL_BYTES)
+                            .ok_or_else(|| {
+                                format!(
+                                    "Aseprite linked cel expansion exceeds {} byte total budget",
+                                    MAX_ASEPRITE_TOTAL_BYTES
+                                )
+                            })?;
                         let mut cloned = src_cel.clone();
                         cloned.opacity = rc.opacity;
                         cloned.z_index = rc.z_index;
@@ -682,6 +745,7 @@ pub fn parse_aseprite_bytes(bytes: &[u8]) -> Result<ParsedAseprite, String> {
                         .get(rc.layer_index)
                         .and_then(|l| l.tileset_index);
                     if let Some(ts) = ts_id.and_then(|id| decoded_tilesets.get(&id)) {
+                        let remaining = MAX_ASEPRITE_TOTAL_BYTES.saturating_sub(total_decoded_bytes);
                         if let Some((pw, ph, rgba)) = decode_tilemap_cel(
                             &raw,
                             cols,
@@ -692,7 +756,14 @@ pub fn parse_aseprite_bytes(bytes: &[u8]) -> Result<ParsedAseprite, String> {
                             mask_y,
                             mask_diag,
                             ts,
-                        ) {
+                            remaining,
+                        )? {
+                            total_decoded_bytes = total_decoded_bytes
+                                .checked_add(rgba.len())
+                                .filter(|&n| n <= MAX_ASEPRITE_TOTAL_BYTES)
+                                .ok_or_else(|| {
+                                    "Aseprite decoded memory budget exceeded".to_owned()
+                                })?;
                             cels.push(AsepriteCel {
                                 layer_index: rc.layer_index,
                                 x: rc.x,
@@ -738,14 +809,30 @@ fn decode_cel_pixels(
     transparent_idx: u8,
     is_background: bool,
     pal: &[[u8; 4]],
+    max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     let px_count = w
         .checked_mul(h)
         .ok_or_else(|| "Aseprite cel dimensions overflow".to_owned())?;
+    let bytes_per_pixel = match depth {
+        32 => 4usize,
+        16 => 2usize,
+        8 => 1usize,
+        _ => return Err(format!("Unsupported Aseprite color depth: {depth}")),
+    };
+    let expected_raw = px_count
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| "Aseprite cel raw byte count overflow".to_owned())?;
+    if raw.len() < expected_raw {
+        return Err(format!(
+            "Aseprite cel pixel data truncated: expected {expected_raw} bytes for {w}x{h}@{depth}bpp, got {}",
+            raw.len()
+        ));
+    }
     let byte_len = px_count
         .checked_mul(4)
         .ok_or_else(|| "Aseprite cel byte count overflow".to_owned())?;
-    if byte_len > MAX_DECOMPRESSED_BYTES * 4 {
+    if byte_len > (MAX_DECOMPRESSED_BYTES * 4).min(max_bytes) {
         return Err("Aseprite cel RGBA buffer exceeds safety limit".to_owned());
     }
     let mut out = vec![0u8; byte_len];
@@ -795,38 +882,57 @@ fn decode_tilemap_cel(
     mask_y: u32,
     mask_diag: u32,
     ts: &DecodedTileset,
-) -> Option<(usize, usize, Vec<u8>)> {
+    max_bytes: usize,
+) -> Result<Option<(usize, usize, Vec<u8>)>, String> {
     if cols == 0 || rows == 0 || ts.tile_w == 0 || ts.tile_h == 0 {
-        return None;
+        return Ok(None);
     }
     let bytes_per_tile = match bits_per_tile {
         8 => 1usize,
         16 => 2usize,
         32 => 4usize,
-        _ => return None,
+        _ => return Ok(None),
     };
-    let pw = cols.checked_mul(ts.tile_w)?;
-    let ph = rows.checked_mul(ts.tile_h)?;
-    let byte_len = pw.checked_mul(ph)?.checked_mul(4)?;
-    if byte_len > MAX_DECOMPRESSED_BYTES * 4 {
-        return None;
+    let tile_cells = cols
+        .checked_mul(rows)
+        .ok_or_else(|| "Aseprite tilemap grid dimensions overflow".to_owned())?;
+    let expected_raw = tile_cells
+        .checked_mul(bytes_per_tile)
+        .ok_or_else(|| "Aseprite tilemap raw byte count overflow".to_owned())?;
+    if raw.len() < expected_raw {
+        return Err(format!(
+            "Aseprite tilemap cel data truncated: expected {expected_raw} bytes, got {}",
+            raw.len()
+        ));
     }
+    let pw = cols
+        .checked_mul(ts.tile_w)
+        .ok_or_else(|| "Aseprite tilemap pixel width overflow".to_owned())?;
+    let ph = rows
+        .checked_mul(ts.tile_h)
+        .ok_or_else(|| "Aseprite tilemap pixel height overflow".to_owned())?;
+    let byte_len = pw
+        .checked_mul(ph)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "Aseprite tilemap RGBA buffer overflow".to_owned())?;
+    if byte_len > (MAX_DECOMPRESSED_BYTES * 4).min(max_bytes) {
+        return Err("Aseprite tilemap cel RGBA buffer exceeds safety limit".to_owned());
+    }
+    let tile_stride = ts
+        .tile_w
+        .checked_mul(ts.tile_h)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "Aseprite tile stride overflow".to_owned())?;
     let mut out = vec![0u8; byte_len];
-    let tile_stride = ts.tile_w.checked_mul(ts.tile_h)?.checked_mul(4)?;
 
     for ty in 0..rows {
         for tx in 0..cols {
             let off = (ty * cols + tx) * bytes_per_tile;
             let raw_val = match bytes_per_tile {
-                1 => *raw.get(off)? as u32,
-                2 => u16::from_le_bytes([*raw.get(off)?, *raw.get(off + 1)?]) as u32,
-                4 => u32::from_le_bytes([
-                    *raw.get(off)?,
-                    *raw.get(off + 1)?,
-                    *raw.get(off + 2)?,
-                    *raw.get(off + 3)?,
-                ]),
-                _ => return None,
+                1 => raw[off] as u32,
+                2 => u16::from_le_bytes([raw[off], raw[off + 1]]) as u32,
+                4 => u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]),
+                _ => return Ok(None),
             };
             let tile_id = (raw_val & mask_id) as usize;
             if tile_id == 0 || tile_id >= ts.tile_count {
@@ -859,7 +965,7 @@ fn decode_tilemap_cel(
             }
         }
     }
-    Some((pw, ph, out))
+    Ok(Some((pw, ph, out)))
 }
 
 /// Returns the ordered list of source frame indices for an Aseprite tag,
@@ -974,27 +1080,89 @@ pub fn build_aseprite_import(
         AsepriteLayoutMode::SingleCanvas { px_w, px_h } => (px_w.max(1), px_h.max(1)),
         _ => (parsed.frame_w.max(1), parsed.frame_h.max(1)),
     };
-    let width = cols.saturating_mul(cell_w as usize).max(fw).max(1);
-    let height = rows.saturating_mul(cell_h as usize).max(fh).max(1);
+    let width = cols
+        .checked_mul(cell_w as usize)
+        .ok_or_else(|| "Imported Aseprite canvas width overflows memory".to_owned())?
+        .max(fw)
+        .max(1);
+    let height = rows
+        .checked_mul(cell_h as usize)
+        .ok_or_else(|| "Imported Aseprite canvas height overflows memory".to_owned())?
+        .max(fh)
+        .max(1);
     let buf_bytes = width
         .checked_mul(height)
         .and_then(|p| p.checked_mul(4))
         .ok_or_else(|| "Imported Aseprite canvas dimensions overflow memory".to_owned())?;
 
-    let mut layer_stack = LayerStack::try_new(width, height)
-        .ok_or_else(|| "Imported Aseprite canvas exceeds addressable memory".to_owned())?;
-    let initial_id = layer_stack.active_layer_id();
+    let non_group_layers = parsed.layers.iter().filter(|l| !l.is_group).count();
+    let non_group_sheet_bytes = non_group_layers
+        .checked_mul(buf_bytes)
+        .ok_or_else(|| "Imported Aseprite layer sheet memory overflows".to_owned())?;
+    if non_group_sheet_bytes > MAX_ASEPRITE_TOTAL_BYTES {
+        return Err(format!(
+            "Imported Aseprite layer sheets ({non_group_sheet_bytes} bytes) exceed {} byte limit",
+            MAX_ASEPRITE_TOTAL_BYTES
+        ));
+    }
+    let total_layer_bytes = parsed
+        .layers
+        .len()
+        .max(1)
+        .checked_mul(buf_bytes)
+        .ok_or_else(|| "Imported Aseprite layer stack memory overflows".to_owned())?;
+    let cel_bytes = parsed
+        .frames
+        .iter()
+        .flat_map(|f| f.cels.iter())
+        .try_fold(0usize, |acc, c| acc.checked_add(c.rgba.len()))
+        .ok_or_else(|| "Imported Aseprite cel memory overflows".to_owned())?;
+    if cel_bytes
+        .checked_add(total_layer_bytes)
+        .is_none_or(|t| t > MAX_ASEPRITE_TOTAL_BYTES)
+    {
+        return Err(format!(
+            "Imported Aseprite total memory exceeds {} byte limit",
+            MAX_ASEPRITE_TOTAL_BYTES
+        ));
+    }
 
-    // Build Pyxross layers matching Aseprite's bottom-to-top layer order.
-    let mut layer_buffers: Vec<Vec<u8>> = (0..parsed.layers.len())
-        .map(|i| {
-            if parsed.layers[i].is_group {
-                Vec::new()
+    // Pre-allocate final Layer PixelBuffers directly (single sheet copy in RAM,
+    // avoiding 2x sheet allocation during layer_buffers -> LayerStack conversion).
+    let mut parent_stack: Vec<(u16, LayerId)> = Vec::new();
+    let mut layers_vec: Vec<Layer> = Vec::with_capacity(parsed.layers.len());
+    for (idx, info) in parsed.layers.iter().enumerate() {
+        let id = LayerId::new((idx as u64) + 2);
+        while parent_stack
+            .last()
+            .is_some_and(|(lvl, _)| *lvl >= info.child_level)
+        {
+            parent_stack.pop();
+        }
+        let parent = parent_stack.last().map(|(_, pid)| *pid);
+        let buffer = PixelBuffer::try_new(width, height)
+            .ok_or_else(|| "Imported Aseprite canvas exceeds addressable memory".to_owned())?;
+        layers_vec.push(Layer {
+            id,
+            name: if info.name.trim().is_empty() {
+                format!("Layer {}", idx + 1)
             } else {
-                vec![0u8; buf_bytes]
-            }
-        })
-        .collect();
+                info.name.clone()
+            },
+            visible: info.visible,
+            opacity: (info.opacity as f32 / 255.0).clamp(0.0, 1.0),
+            blend: info.blend,
+            buffer,
+            parent,
+            is_group: info.is_group,
+            tilemap: None,
+            locked: info.locked,
+            tilemap_cache: std::cell::RefCell::new(None),
+        });
+        if info.is_group {
+            parent_stack.push((info.child_level, id));
+        }
+    }
 
     let mut animations = AnimationSet::new();
     let mut first_anim = true;
@@ -1008,12 +1176,13 @@ pub fn build_aseprite_import(
         let mut ordered: Vec<&AsepriteCel> = frame.cels.iter().collect();
         ordered.sort_by_key(|c| (c.layer_index as i32 + c.z_index as i32, c.z_index));
         for cel in ordered {
-            let Some(buf) = layer_buffers.get_mut(cel.layer_index) else {
+            let Some(layer) = layers_vec.get_mut(cel.layer_index) else {
                 continue;
             };
-            if buf.is_empty() {
+            if layer.is_group {
                 continue;
             }
+            let buf = layer.buffer.as_bytes_mut();
             for cy in 0..cel.h {
                 let py = cel.y + cy as i32;
                 if py < 0 || py >= fh as i32 {
@@ -1158,48 +1327,16 @@ pub fn build_aseprite_import(
         }
     }
 
-    // Populate LayerStack with layers.
-    let mut parent_stack: Vec<(u16, LayerId)> = Vec::new();
-    for (idx, info) in parsed.layers.iter().enumerate() {
-        let id = LayerId::new((idx as u64) + 2);
-        while parent_stack
-            .last()
-            .is_some_and(|(lvl, _)| *lvl >= info.child_level)
-        {
-            parent_stack.pop();
-        }
-        let parent = parent_stack.last().map(|(_, pid)| *pid);
-        let mut buffer = PixelBuffer::new(width, height);
-        if !info.is_group {
-            if let Some(raw) = layer_buffers.get(idx) {
-                if raw.len() == buffer.as_bytes().len() {
-                    buffer.as_bytes_mut().copy_from_slice(raw);
-                }
-            }
-        }
-        let layer = Layer {
-            id,
-            name: if info.name.trim().is_empty() {
-                format!("Layer {}", idx + 1)
-            } else {
-                info.name.clone()
-            },
-            visible: info.visible,
-            opacity: (info.opacity as f32 / 255.0).clamp(0.0, 1.0),
-            blend: info.blend,
-            buffer,
-            parent,
-            is_group: info.is_group,
-            tilemap: None,
-            locked: info.locked,
-            tilemap_cache: std::cell::RefCell::new(None),
-        };
+    // Populate LayerStack with the pre-blitted layers.
+    let mut layer_stack = LayerStack::try_new(width, height)
+        .ok_or_else(|| "Imported Aseprite canvas exceeds addressable memory".to_owned())?;
+    let initial_id = layer_stack.active_layer_id();
+    for (idx, layer) in layers_vec.into_iter().enumerate() {
         layer_stack.insert_layer(layer, idx);
-        if info.is_group {
-            parent_stack.push((info.child_level, id));
+        if idx == 0 {
+            layer_stack.remove_layer(initial_id);
         }
     }
-    layer_stack.remove_layer(initial_id);
     if layer_stack.active_layer().is_group {
         if let Some(drawable) = layer_stack.iter().filter(|l| !l.is_group).last() {
             let id = drawable.id;
@@ -2132,5 +2269,109 @@ mod tests {
         file.extend_from_slice(&frame);
 
         assert!(parse_aseprite_bytes(&file).is_err());
+    }
+
+    #[test]
+    fn decode_cel_and_tilemap_reject_truncated_raw_claiming_huge_dims() {
+        // Empty raw claiming 8192x8192 must return Err without allocating 256 MiB.
+        assert!(decode_cel_pixels(&[], 8192, 8192, 32, 0, false, &[], usize::MAX).is_err());
+        assert!(decode_cel_pixels(&[1, 2, 3], 4096, 4096, 8, 0, false, &[], usize::MAX).is_err());
+
+        let dummy_ts = DecodedTileset {
+            tile_count: 2,
+            tile_w: 16,
+            tile_h: 16,
+            rgba: vec![0u8; 2 * 16 * 16 * 4],
+        };
+        assert!(
+            decode_tilemap_cel(&[], 512, 512, 32, 0xFFFF, 0, 0, 0, &dummy_ts, usize::MAX).is_err()
+        );
+    }
+
+    #[test]
+    fn parse_rejects_linked_cel_expansion_exceeding_total_budget() {
+        // One 2048x2048 RGBA cel (16 MiB) compressed to tiny zlib + 33 linked frames
+        // => 34 * 16 MiB = 544 MiB > 512 MiB MAX_ASEPRITE_TOTAL_BYTES.
+        let cw: u16 = 2048;
+        let ch: u16 = 2048;
+        let raw_px = vec![0u8; (cw as usize) * (ch as usize) * 4];
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&raw_px).unwrap();
+        let compressed = enc.finish().unwrap();
+        drop(raw_px);
+
+        fn make_frame(chunks: &[u8], num_chunks: u32) -> Vec<u8> {
+            let mut f = Vec::new();
+            f.extend_from_slice(&((16 + chunks.len()) as u32).to_le_bytes());
+            f.extend_from_slice(&0xF1FAu16.to_le_bytes());
+            f.extend_from_slice(&(num_chunks as u16).to_le_bytes());
+            f.extend_from_slice(&100u16.to_le_bytes());
+            f.extend_from_slice(&0u16.to_le_bytes());
+            f.extend_from_slice(&num_chunks.to_le_bytes());
+            f.extend_from_slice(chunks);
+            f
+        }
+        fn make_chunk(ctype: u16, payload: &[u8]) -> Vec<u8> {
+            let mut c = Vec::new();
+            c.extend_from_slice(&((6 + payload.len()) as u32).to_le_bytes());
+            c.extend_from_slice(&ctype.to_le_bytes());
+            c.extend_from_slice(payload);
+            c
+        }
+
+        let mut cel0 = Vec::new();
+        cel0.extend_from_slice(&0u16.to_le_bytes());
+        cel0.extend_from_slice(&0i16.to_le_bytes());
+        cel0.extend_from_slice(&0i16.to_le_bytes());
+        cel0.push(255);
+        cel0.extend_from_slice(&2u16.to_le_bytes()); // compressed image
+        cel0.extend_from_slice(&0i16.to_le_bytes());
+        cel0.extend_from_slice(&[0u8; 5]);
+        cel0.extend_from_slice(&cw.to_le_bytes());
+        cel0.extend_from_slice(&ch.to_le_bytes());
+        cel0.extend_from_slice(&compressed);
+
+        let mut all_frames = make_frame(&make_chunk(0x2005, &cel0), 1);
+        let total_frames: u16 = 34;
+        for _ in 1..total_frames {
+            let mut linked = Vec::new();
+            linked.extend_from_slice(&0u16.to_le_bytes());
+            linked.extend_from_slice(&0i16.to_le_bytes());
+            linked.extend_from_slice(&0i16.to_le_bytes());
+            linked.push(255);
+            linked.extend_from_slice(&1u16.to_le_bytes()); // linked cel
+            linked.extend_from_slice(&0i16.to_le_bytes());
+            linked.extend_from_slice(&[0u8; 5]);
+            linked.extend_from_slice(&0u16.to_le_bytes()); // linked to frame 0
+            all_frames.extend_from_slice(&make_frame(&make_chunk(0x2005, &linked), 1));
+        }
+
+        let mut file = Vec::with_capacity(128 + all_frames.len());
+        file.extend_from_slice(&((128 + all_frames.len()) as u32).to_le_bytes());
+        file.extend_from_slice(&0xA5E0u16.to_le_bytes());
+        file.extend_from_slice(&total_frames.to_le_bytes());
+        file.extend_from_slice(&cw.to_le_bytes());
+        file.extend_from_slice(&ch.to_le_bytes());
+        file.extend_from_slice(&32u16.to_le_bytes());
+        file.resize(128, 0);
+        file.extend_from_slice(&all_frames);
+
+        assert!(parse_aseprite_bytes(&file).is_err());
+    }
+
+    #[test]
+    fn build_aseprite_import_rejects_oversized_layer_sheets_without_oom() {
+        let parsed = ParsedAseprite {
+            frame_w: 16384,
+            frame_h: 16384,
+            layers: vec![test_layer_info("L1")],
+            frames: vec![AsepriteFrame {
+                duration_ms: 100,
+                cels: Vec::new(),
+            }],
+            tags: Vec::new(),
+            palette: None,
+        };
+        assert!(build_aseprite_import(&parsed, "Bomb", AsepriteLayoutMode::SingleRow).is_err());
     }
 }

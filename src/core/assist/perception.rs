@@ -995,6 +995,9 @@ fn draw_text_3x5(
 /// coordinate rulers, checkerboard backdrop, pixel grid, component bounding
 /// boxes, and color-coded lint markers.
 ///
+/// Maximum output pixel count for `render_diagnostic_png` (4096x4096 = 64 MiB RGBA).
+pub const MAX_DIAGNOSTIC_OUTPUT_PIXELS: usize = 16_777_216;
+
 /// Returns `(output_width, output_height, png_bytes)`.
 pub fn render_diagnostic_png(
     buf: &PixelBuffer,
@@ -1006,9 +1009,25 @@ pub fn render_diagnostic_png(
         return Err("diagnostic render rect is empty".to_string());
     }
 
-    let scale = opts.scale.max(1);
     let rw = r.w as usize;
     let rh = r.h as usize;
+    let src_pixels = rw
+        .checked_mul(rh)
+        .ok_or_else(|| "diagnostic image size overflow".to_string())?;
+    if src_pixels > MAX_DIAGNOSTIC_OUTPUT_PIXELS {
+        return Err(format!(
+            "diagnostic region ({rw}x{rh}) exceeds maximum output pixel budget ({MAX_DIAGNOSTIC_OUTPUT_PIXELS})"
+        ));
+    }
+    let max_scale_sq = MAX_DIAGNOSTIC_OUTPUT_PIXELS / src_pixels;
+    let mut max_scale = (max_scale_sq as f64).sqrt().floor() as usize;
+    while (max_scale + 1).saturating_mul(max_scale + 1) <= max_scale_sq {
+        max_scale += 1;
+    }
+    while max_scale > 1 && max_scale.saturating_mul(max_scale) > max_scale_sq {
+        max_scale -= 1;
+    }
+    let scale = opts.scale.max(1).min(max_scale.max(1));
 
     let (left_margin, top_margin) = if opts.show_rulers {
         (26usize, 16usize)
@@ -1451,5 +1470,23 @@ mod tests {
         let decoded2 = decode_png(&bytes2).expect("png decode no rulers");
         assert_eq!(decoded2.width, 32);
         assert_eq!(decoded2.height, 32);
+    }
+
+    #[test]
+    fn diagnostic_png_clamps_extreme_scale_to_pixel_budget() {
+        let buf = PixelBuffer::new(2048, 2048);
+        let opts = DiagnosticPngOptions {
+            scale: 16,
+            show_rulers: false,
+            checkerboard: false,
+            grid: false,
+            show_component_boxes: false,
+            markers: DiagnosticMarkers::default(),
+        };
+        let (w, h, _bytes) =
+            render_diagnostic_png(&buf, Rect2i::new(0, 0, 2048, 2048), &opts)
+                .expect("should clamp scale to 2 to fit 16M pixels");
+        assert_eq!(w, 4096);
+        assert_eq!(h, 4096);
     }
 }

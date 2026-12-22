@@ -646,7 +646,8 @@ fn handle_canvas_lint(store: &ProjectStore, args: &Value) -> (ToolCallResult, bo
     let low_contrast_threshold = args
         .get("low_contrast_threshold")
         .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
+        .filter(|v| v.is_finite())
+        .map(|v| (v as f32).clamp(0.0001, 0.25))
         .unwrap_or(0.03);
 
     let src_buf = match get_source_buffer(proj, args) {
@@ -879,7 +880,7 @@ fn handle_draw_construct(store: &mut ProjectStore, args: &Value) -> (ToolCallRes
                 .get("thickness")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1)
-                .max(1) as u32;
+                .clamp(1, 256) as u32;
             match edit_layer_region_undoable(proj, layer_id, rect, "Construct", |buf| {
                 written = draw_pixel_perfect_curve(
                     buf,
@@ -1692,7 +1693,10 @@ fn get_source_buffer(proj: &ProjectSession, args: &Value) -> Result<PixelBuffer,
     }
 }
 
-fn find_layer_buffer_by_name(proj: &ProjectSession, name: &str) -> Result<PixelBuffer, String> {
+pub(crate) fn find_layer_buffer_by_name(
+    proj: &ProjectSession,
+    name: &str,
+) -> Result<PixelBuffer, String> {
     let layer = proj
         .layers
         .iter()
@@ -1728,7 +1732,7 @@ fn project_palette_colors(proj: &ProjectSession) -> Vec<Color> {
         .unwrap_or_default()
 }
 
-fn parse_palette_arg(
+pub(crate) fn parse_palette_arg(
     proj: &ProjectSession,
     val: Option<&Value>,
 ) -> Result<Option<Vec<Color>>, String> {
@@ -1760,7 +1764,16 @@ fn get_constraint_field<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
         .or_else(|| args.get(key).filter(|v| !v.is_null()))
 }
 
-fn parse_constraints(
+pub(crate) fn has_any_constraints(args: &Value) -> bool {
+    get_constraint_field(args, "alpha_lock")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || get_constraint_field(args, "palette_lock").is_some()
+        || get_constraint_field(args, "clip_layer_name").is_some()
+        || get_constraint_field(args, "forbid_layer_name").is_some()
+}
+
+pub(crate) fn parse_constraints(
     proj: &ProjectSession,
     args: &Value,
     rect: Rect2i,
@@ -1772,7 +1785,8 @@ fn parse_constraints(
     let clip_name = get_constraint_field(args, "clip_layer_name").and_then(|v| v.as_str());
     let max_expand_px = get_constraint_field(args, "max_expand_px")
         .and_then(|v| v.as_i64())
-        .unwrap_or(0) as i32;
+        .unwrap_or(0)
+        .clamp(0, 256) as i32;
     let forbid_name = get_constraint_field(args, "forbid_layer_name").and_then(|v| v.as_str());
 
     let clip_mask = if clip_name.is_some() || forbid_name.is_some() {
@@ -1801,7 +1815,7 @@ fn parse_constraints(
     })
 }
 
-fn rgba_to_hex(rgba: [u8; 4]) -> String {
+pub(crate) fn rgba_to_hex(rgba: [u8; 4]) -> String {
     color_to_hex(Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3]))
 }
 
@@ -1809,7 +1823,7 @@ fn rect_to_json(r: Rect2i) -> Value {
     json!({ "x": r.x, "y": r.y, "width": r.w, "height": r.h })
 }
 
-fn lint_report_to_json(report: &LintReport) -> Value {
+pub(crate) fn lint_report_to_json(report: &LintReport) -> Value {
     let low_contrast: Vec<Value> = report
         .low_contrast_pairs
         .iter()
@@ -1873,6 +1887,9 @@ fn parse_f32_pair(v: &Value, label: &str) -> Result<(f32, f32), String> {
             let y = arr[1]
                 .as_f64()
                 .ok_or_else(|| format!("{label}[1] must be a number"))? as f32;
+            if !x.is_finite() || !y.is_finite() {
+                return Err(format!("{label} coordinates must be finite"));
+            }
             return Ok((x, y));
         }
     } else if let Some(obj) = v.as_object() {
@@ -1880,7 +1897,11 @@ fn parse_f32_pair(v: &Value, label: &str) -> Result<(f32, f32), String> {
             obj.get("x").and_then(|n| n.as_f64()),
             obj.get("y").and_then(|n| n.as_f64()),
         ) {
-            return Ok((x as f32, y as f32));
+            let (x, y) = (x as f32, y as f32);
+            if !x.is_finite() || !y.is_finite() {
+                return Err(format!("{label} coordinates must be finite"));
+            }
+            return Ok((x, y));
         }
     }
     Err(format!("{label} must be [x, y] or {{x, y}}"))

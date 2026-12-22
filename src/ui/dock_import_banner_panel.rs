@@ -207,6 +207,18 @@ impl ImportBannerHost {
         std::mem::take(&mut self.events)
     }
 
+    /// Releases the decoded source RGBA buffer and uploaded GPU preview texture
+    /// while preserving user-facing crop mode and banner name defaults.
+    pub fn clear_buffers(&mut self) {
+        self.src_w = 1;
+        self.src_h = 1;
+        self.src_rgba = vec![0, 0, 0, 255];
+        self.source_texture = None;
+        self.dragging_cut = false;
+        self.error = None;
+        self.events.clear();
+    }
+
     fn ensure_texture(&mut self, ctx: &egui::Context) -> egui::TextureId {
         if self.source_texture.is_none() {
             let image = egui::ColorImage::from_rgba_unmultiplied(

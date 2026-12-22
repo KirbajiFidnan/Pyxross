@@ -327,10 +327,18 @@ impl TransformObject {
     /// of the angle.
     pub fn local_scaled_dims(&self) -> (usize, usize) {
         match self.layers.first() {
-            Some(layer) => (
-                checked_scaled_dimension(layer.w, self.sx).unwrap_or(0),
-                checked_scaled_dimension(layer.h, self.sy).unwrap_or(0),
-            ),
+            Some(layer) => {
+                let Some(sw) = checked_scaled_dimension(layer.w, self.sx) else {
+                    return (0, 0);
+                };
+                let Some(sh) = checked_scaled_dimension(layer.h, self.sy) else {
+                    return (0, 0);
+                };
+                if sw.checked_mul(sh).is_none_or(|p| p > MAX_TRANSFORM_PIXELS) {
+                    return (0, 0);
+                }
+                (sw, sh)
+            }
             None => (0, 0),
         }
     }
@@ -725,7 +733,7 @@ impl TransformObject {
         let Some(sh) = checked_scaled_dimension(h, self.sy) else {
             return (0, 0);
         };
-        if sw == 0 || sh == 0 {
+        if sw == 0 || sh == 0 || sw.checked_mul(sh).is_none_or(|p| p > MAX_TRANSFORM_PIXELS) {
             return (0, 0);
         }
         rotated_bounds(sw, sh, self.angle_deg)
@@ -834,7 +842,7 @@ fn placement_math(
     let Some(sh) = checked_scaled_dimension(h, sy) else {
         return pos;
     };
-    if sw == 0 || sh == 0 {
+    if sw == 0 || sh == 0 || sw.checked_mul(sh).is_none_or(|p| p > MAX_TRANSFORM_PIXELS) {
         return pos;
     }
     let (rw, rh) = rotated_bounds(sw, sh, angle_deg);
@@ -1045,6 +1053,9 @@ fn transform_layer(
     let Some(sh) = checked_scaled_dimension(fh, sy) else {
         return (Vec::new(), 0, 0, pos);
     };
+    if sw.checked_mul(sh).is_none_or(|p| p > MAX_TRANSFORM_PIXELS) {
+        return (Vec::new(), 0, 0, pos);
+    }
     let sbuf = scale_nn(&fbuf, fw, fh, sw, sh);
     if sbuf.is_empty() {
         return (Vec::new(), 0, 0, pos);
@@ -1129,11 +1140,11 @@ fn scale_rotate_nn(
     let Some(sh) = checked_scaled_dimension(h, sy) else {
         return (Vec::new(), 0, 0, pos);
     };
-    if sw == 0 || sh == 0 {
+    if sw == 0 || sh == 0 || sw.checked_mul(sh).is_none_or(|p| p > MAX_TRANSFORM_PIXELS) {
         return (Vec::new(), 0, 0, pos);
     }
     let (rw, rh) = rotated_bounds(sw, sh, angle_deg);
-    if rw == 0 || rh == 0 {
+    if rw == 0 || rh == 0 || rw.checked_mul(rh).is_none_or(|p| p > MAX_TRANSFORM_PIXELS) {
         return (Vec::new(), 0, 0, pos);
     }
     let dst = placement_math(w, h, pos, pivot, angle_deg, sx, sy);
@@ -1201,12 +1212,25 @@ fn scale_rotate_nn(
     (out, rw, rh, dst)
 }
 
+/// Maximum width or height allowed for a scaled transform buffer.
+pub const MAX_TRANSFORM_DIMENSION: usize = 16_384;
+/// Maximum total pixel count allowed for a scaled transform buffer (256 MiB RGBA8).
+pub const MAX_TRANSFORM_PIXELS: usize = 67_108_864;
+
 fn checked_scaled_dimension(dimension: usize, factor: f32) -> Option<usize> {
     let scaled = dimension as f64 * factor as f64;
-    if !scaled.is_finite() || scaled <= 0.0 || scaled.ceil() >= usize::MAX as f64 {
+    if !scaled.is_finite() || scaled <= 0.0 {
         return None;
     }
-    Some(scaled.ceil() as usize)
+    let ceil = scaled.ceil();
+    if ceil > MAX_TRANSFORM_DIMENSION as f64 {
+        return None;
+    }
+    let out = ceil as usize;
+    if out == 0 || out > MAX_TRANSFORM_DIMENSION {
+        return None;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -2829,5 +2853,33 @@ mod tests {
             "commit must use the selected algorithm, not the preview override"
         );
         assert_eq!(obj.algorithm(), TransformAlgorithm::CleanEdge);
+    }
+
+    #[test]
+    fn extreme_scale_is_guarded_without_oom() {
+        let (buf, w, h) = fixture_3x3();
+        let mut obj = TransformObject::lift(layer(buf, w, h, 0), (0.0, 0.0));
+        obj.scale_by(1e10);
+        assert_eq!(obj.local_scaled_dims(), (0, 0));
+        assert_eq!(obj.bounds_size(), (0, 0));
+        let committed = obj.commit();
+        assert_eq!(committed.len(), 1);
+        assert!(committed[0].buf.is_empty());
+        assert_eq!((committed[0].w, committed[0].h), (0, 0));
+
+        // Both dimensions <= MAX_TRANSFORM_DIMENSION (16_384), but sw * sh > 67_108_864.
+        let (buf2, w2, h2) = fixture_transparent_4x4();
+        let mut obj2 = TransformObject::lift(layer(buf2, w2, h2, 0), (0.0, 0.0));
+        obj2.resize(4096.0, 4096.0);
+        assert_eq!(obj2.local_scaled_dims(), (0, 0));
+        assert_eq!(obj2.bounds_size(), (0, 0));
+        let committed2 = obj2.commit();
+        assert!(committed2[0].buf.is_empty());
+
+        // Non-uniform + generic angle path also guarded.
+        obj2.set_angle(25.0);
+        obj2.resize(4096.0, 2048.0);
+        let committed3 = obj2.commit();
+        assert!(committed3[0].buf.is_empty());
     }
 }

@@ -730,19 +730,29 @@ pub fn draw_to(buf: &mut PixelBuffer, spec: BrushSpec, x: i32, y: i32, color: Co
     );
 }
 
-/// Integer Bresenham line from `a` to `b`, both endpoints inclusive.
+/// Hard upper bound on points generated per Bresenham segment so extreme
+/// coordinate inputs cannot trigger multi-gigabyte allocations.
+pub(crate) const MAX_BRUSH_SEGMENT_POINTS: usize = 65_536;
+
+/// Integer Bresenham line from `a` to `b`, both endpoints inclusive
+/// (capped at [`MAX_BRUSH_SEGMENT_POINTS`] points per segment).
 pub(crate) fn bresenham_line(a: (i32, i32), b: (i32, i32)) -> Vec<(i32, i32)> {
-    let (mut x, mut y) = a;
-    let (x1, y1) = b;
+    let mut x = i64::from(a.0);
+    let mut y = i64::from(a.1);
+    let x1 = i64::from(b.0);
+    let y1 = i64::from(b.1);
     let dx = (x1 - x).abs();
     let dy = -(y1 - y).abs();
-    let sx = if x < x1 { 1 } else { -1 };
-    let sy = if y < y1 { 1 } else { -1 };
+    let sx: i64 = if x < x1 { 1 } else { -1 };
+    let sy: i64 = if y < y1 { 1 } else { -1 };
     let mut err = dx + dy;
-    let mut points = Vec::new();
+    let estimated = (dx.max(-dy) as usize)
+        .saturating_add(1)
+        .min(MAX_BRUSH_SEGMENT_POINTS);
+    let mut points = Vec::with_capacity(estimated);
     loop {
-        points.push((x, y));
-        if x == x1 && y == y1 {
+        points.push((x as i32, y as i32));
+        if (x == x1 && y == y1) || points.len() >= MAX_BRUSH_SEGMENT_POINTS {
             break;
         }
         let e2 = 2 * err;
@@ -1464,6 +1474,24 @@ mod tests {
         assert_eq!(fwd.len(), rev.len());
         assert_eq!(rev.first(), Some(&(4, 2)));
         assert_eq!(rev.last(), Some(&(0, 0)));
+    }
+
+    #[test]
+    fn bresenham_extreme_endpoints_no_overflow_or_oom() {
+        let diag = bresenham_line((i32::MIN, i32::MIN), (i32::MAX, i32::MAX));
+        assert_eq!(diag.len(), MAX_BRUSH_SEGMENT_POINTS);
+        assert_eq!(diag.first(), Some(&(i32::MIN, i32::MIN)));
+
+        let anti_diag = bresenham_line((i32::MAX, i32::MIN), (i32::MIN, i32::MAX));
+        assert_eq!(anti_diag.len(), MAX_BRUSH_SEGMENT_POINTS);
+        assert_eq!(anti_diag.first(), Some(&(i32::MAX, i32::MIN)));
+
+        let horiz = bresenham_line((0, 0), (i32::MIN, 0));
+        assert_eq!(horiz.len(), MAX_BRUSH_SEGMENT_POINTS);
+        assert_eq!(horiz.first(), Some(&(0, 0)));
+
+        let same = bresenham_line((i32::MIN, i32::MAX), (i32::MIN, i32::MAX));
+        assert_eq!(same, vec![(i32::MIN, i32::MAX)]);
     }
 
     #[test]

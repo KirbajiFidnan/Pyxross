@@ -185,6 +185,16 @@ impl ImportImageHost {
     pub fn set_error(&mut self, msg: String) {
         self.view.borrow_mut().error = Some(msg);
     }
+
+    /// Drops retained decoded pixel buffers while keeping user-facing split
+    /// options intact.
+    pub fn clear_buffers(&mut self) {
+        let mut view = self.view.borrow_mut();
+        view.preview_rgba = None;
+        view.error = None;
+        view.preview_generation = view.preview_generation.wrapping_add(1);
+        self.events.borrow_mut().clear();
+    }
 }
 
 /// Parses a single positive integer axis (`>= 1`).
@@ -1136,6 +1146,25 @@ mod tests {
         host.events.borrow_mut().push(ImportImageEvent::Cancel);
         assert_eq!(host.take_events().len(), 1);
         assert!(host.take_events().is_empty());
+    }
+
+    #[test]
+    fn clear_buffers_drops_preview_rgba_while_preserving_options() {
+        let host = host_rc_seeded();
+        host.borrow_mut().set_preview_rgba(vec![255; 64 * 64 * 4]);
+        {
+            let h = host.borrow();
+            let mut v = h.view.borrow_mut();
+            v.pixels_x_text = "16".to_owned();
+            v.pixels_y_text = "16".to_owned();
+            on_pixels_edited(&mut v);
+        }
+        host.borrow_mut().clear_buffers();
+        let h = host.borrow();
+        let v = h.view.borrow();
+        assert!(v.preview_rgba.is_none());
+        assert_eq!(v.pixels_x_text, "16");
+        assert_eq!(v.regions_x_text, "4");
     }
 
     #[test]

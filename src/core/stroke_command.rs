@@ -190,13 +190,20 @@ impl StrokeSession {
         Some((region, before, after))
     }
 
-    /// Finalize the stroke and produce an undo command.
+    /// Finalize the stroke and produce an undo command covering only the tight
+    /// bounding box of changed pixels.
     ///
-    /// The command stores the full before/after delta for the captured region,
-    /// bound to the session's layer, ready to push onto an
-    /// [`UndoStack`](crate::core::undo::UndoStack).
+    /// Returns `None` when the stroke did not change any pixel in the captured
+    /// region (or when the buffer/capture dimensions no longer match).
     pub fn finish(self, buf: &PixelBuffer) -> Option<ReverseDeltaCommand> {
-        stroke_to_undo_command(&self.record, self.layer, buf)
+        let (region, before, after) = self.preview_delta(buf)?;
+        Some(ReverseDeltaCommand::new(
+            STROKE_UNDO_NAME,
+            self.layer,
+            region,
+            before,
+            after,
+        ))
     }
 }
 
@@ -537,6 +544,49 @@ mod tests {
         assert_eq!(
             layers.active_layer().buffer.get_pixel(1, 1),
             Some(Color::rgb(30, 60, 90))
+        );
+    }
+
+    #[test]
+    fn stroke_session_finish_returns_none_for_noop() {
+        let layers = LayerStack::new(16, 16);
+        let lid = layers.active_layer_id();
+        let canvas = Rect2i::new(0, 0, 16, 16);
+        let stroke = Stroke::new(BrushSpec::PENCIL_1PX, DrawMode::Pen, Color::WHITE);
+        let session =
+            StrokeSession::begin(&layers.active_layer().buffer, stroke, canvas, lid).unwrap();
+        assert!(session.finish(&layers.active_layer().buffer).is_none());
+    }
+
+    #[test]
+    fn stroke_session_finish_is_tight_for_single_pixel_on_large_canvas() {
+        let mut layers = LayerStack::new(512, 512);
+        let lid = layers.active_layer_id();
+        let canvas = Rect2i::new(0, 0, 512, 512);
+        let stroke = Stroke::new(BrushSpec::PENCIL_1PX, DrawMode::Pen, Color::WHITE);
+        let mut session =
+            StrokeSession::begin(&layers.active_layer().buffer, stroke, canvas, lid).unwrap();
+        session
+            .stroke_mut()
+            .start(&mut layers.active_layer_mut().buffer, 123, 234);
+
+        let mut cmd = session
+            .finish(&layers.active_layer().buffer)
+            .expect("1x1 stroke changed a pixel");
+        assert_eq!(cmd.region(), Rect2i::new(123, 234, 1, 1));
+        assert_eq!(cmd.before().len() + cmd.after().len(), 8);
+        assert_eq!(cmd.before(), &[0, 0, 0, 0]);
+        assert_eq!(cmd.after(), &[255, 255, 255, 255]);
+
+        assert!(cmd.undo(&mut ctx(&mut layers)));
+        assert_eq!(
+            layers.active_layer().buffer.get_pixel(123, 234),
+            Some(Color::TRANSPARENT)
+        );
+        assert!(cmd.redo(&mut ctx(&mut layers)));
+        assert_eq!(
+            layers.active_layer().buffer.get_pixel(123, 234),
+            Some(Color::WHITE)
         );
     }
 }

@@ -31,6 +31,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::assist::workflow::AssistMetadata;
 use crate::core::model::BlendMode;
 use crate::core::tilemap::{TileMap, TilePalette, TileSize};
 
@@ -73,6 +74,9 @@ pub struct Document {
     pub tile_palette: TilePalette,
     /// Editor preferences.
     pub editor: EditorSettings,
+    /// Optional assist workflow metadata (palette symbols, landmarks, style guide, progress).
+    #[serde(default, skip_serializing_if = "AssistMetadata::is_empty")]
+    pub assist: AssistMetadata,
 }
 
 /// A single layer's metadata plus its pixel buffer.
@@ -205,5 +209,56 @@ mod tests {
         assert_eq!(doc.delay_multiplier, 100);
         assert_eq!(doc.name, "walk");
         assert!(doc.loop_flag);
+    }
+
+    #[test]
+    fn document_assist_backward_compat_and_roundtrip() {
+        use crate::core::assist::workflow::{Landmark, RegionProgress};
+
+        // 1. Empty assist is omitted during serialization (byte-exact compat).
+        let empty_doc = Document::default();
+        let empty_json = serde_json::to_string(&empty_doc).unwrap();
+        assert!(!empty_json.contains("\"assist\""));
+
+        // 2. Missing `assist` key deserializes to default empty `AssistMetadata`.
+        let loaded_empty: Document = serde_json::from_str(&empty_json).unwrap();
+        assert_eq!(loaded_empty, empty_doc);
+        assert!(loaded_empty.assist.is_empty());
+
+        // 3. Populated `assist` serializes and round-trips cleanly.
+        let mut populated = Document::default();
+        populated
+            .assist
+            .palette_symbols
+            .set_symbol('o', [12, 12, 16, 255], Some("outline".to_string()))
+            .unwrap();
+        populated
+            .assist
+            .landmarks
+            .insert(
+                AssistMetadata::region_key(0, 0),
+                vec![Landmark {
+                    name: "eyes".to_string(),
+                    x: 8,
+                    y: 6,
+                    note: Some("front gaze".to_string()),
+                }],
+            );
+        populated.assist.style_guide.light_dir = Some("top-left".to_string());
+        populated.assist.style_guide.outline_px = Some(1);
+        populated.assist.progress.insert(
+            AssistMetadata::region_key(0, 0),
+            RegionProgress {
+                status: "done".to_string(),
+                ready: true,
+                blocking_issues: Vec::new(),
+                notes: None,
+            },
+        );
+
+        let populated_json = serde_json::to_string(&populated).unwrap();
+        assert!(populated_json.contains("\"assist\""));
+        let roundtripped: Document = serde_json::from_str(&populated_json).unwrap();
+        assert_eq!(roundtripped, populated);
     }
 }

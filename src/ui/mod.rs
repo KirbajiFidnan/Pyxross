@@ -1811,6 +1811,8 @@ impl App {
         self.texture_dirty = true;
         self.canvas_cache_token = None;
         self.transform_preview = None;
+        self.onion_layer_texture = None;
+        self.onion_behind_texture = None;
     }
 
     fn consume_activation(&mut self, outcome: project::ActivationOutcome) {
@@ -2299,7 +2301,9 @@ impl App {
         let entries = banners::scan_banners();
         let mut items = Vec::with_capacity(entries.len());
         for entry in entries {
-            if let Ok((image, size)) = banners::load_banner_image(&entry.path) {
+            if let Ok((image, size)) =
+                banners::load_banner_thumbnail(&entry.path, banners::BANNER_THUMB_MAX_WIDTH)
+            {
                 let texture = self.ctx.load_texture(
                     format!("banner-thumb:{}", entry.name),
                     image,
@@ -2348,6 +2352,9 @@ impl App {
                     let panel_id =
                         panel_dock::PanelId::new(dock_banner_picker_panel::BANNER_PICKER_PANEL_ID);
                     let _ = self.panel_dock.remove_spec(panel_id);
+                    self.banner_thumb_cache.clear();
+                    self.banner_picker_host
+                        .set_items(Vec::new(), self.ui_style.banner.clone());
                 }
                 dock_banner_picker_panel::BannerPickerEvent::Refresh => {
                     self.refresh_banner_picker_items();
@@ -2412,9 +2419,11 @@ impl App {
             match event {
                 dock_import_banner_panel::ImportBannerEvent::Cancel => {
                     let _ = self.panel_dock.remove_spec(panel_id);
+                    self.import_banner_host.borrow_mut().clear_buffers();
                 }
                 dock_import_banner_panel::ImportBannerEvent::Back => {
                     let _ = self.panel_dock.remove_spec(panel_id);
+                    self.import_banner_host.borrow_mut().clear_buffers();
                     self.open_file_chooser(
                         dock_file_chooser_panel::FileChooserMode::ImportBanner,
                         self.default_save_location(),
@@ -2437,6 +2446,7 @@ impl App {
                             self.apply_active_style(true);
                             self.show_status_toast(format!("Banner '{name}' imported."));
                             let _ = self.panel_dock.remove_spec(panel_id);
+                            self.import_banner_host.borrow_mut().clear_buffers();
                         }
                         Err(err) => {
                             self.import_banner_host.borrow_mut().error = Some(err);
@@ -3002,10 +3012,12 @@ impl App {
                 dock_import_gif_panel::ImportGifEvent::Cancel => {
                     self.close_import_gif_panel();
                     self.pending_gif_import = None;
+                    self.import_gif_host.clear_buffers();
                 }
                 dock_import_gif_panel::ImportGifEvent::Back => {
                     self.close_import_gif_panel();
                     self.pending_gif_import = None;
+                    self.import_gif_host.clear_buffers();
                     self.open_file_chooser(
                         dock_file_chooser_panel::FileChooserMode::ImportGif,
                         self.default_save_location(),
@@ -3022,6 +3034,7 @@ impl App {
                             self.projects.current_mut().last_error = Some(msg);
                         }
                     }
+                    self.import_gif_host.clear_buffers();
                 }
             }
         }
@@ -3076,10 +3089,12 @@ impl App {
                 dock_import_image_panel::ImportImageEvent::Cancel => {
                     self.close_import_image_panel();
                     self.pending_image_import = None;
+                    self.import_image_host.clear_buffers();
                 }
                 dock_import_image_panel::ImportImageEvent::Back => {
                     self.close_import_image_panel();
                     self.pending_image_import = None;
+                    self.import_image_host.clear_buffers();
                     self.open_file_chooser(
                         dock_file_chooser_panel::FileChooserMode::ImportPng,
                         self.default_save_location(),
@@ -3101,6 +3116,7 @@ impl App {
                             self.projects.current_mut().last_error = Some(msg);
                         }
                     }
+                    self.import_image_host.clear_buffers();
                 }
             }
         }
@@ -4681,11 +4697,32 @@ impl App {
         {
             self.recovery_discard();
         }
+        if id.raw() == dock_banner_picker_panel::BANNER_PICKER_PANEL_ID {
+            self.banner_thumb_cache.clear();
+            self.banner_picker_host
+                .set_items(Vec::new(), self.ui_style.banner.clone());
+        }
+        if id.raw() == dock_import_gif_panel::IMPORT_GIF_PANEL_ID {
+            self.pending_gif_import = None;
+            self.import_gif_host.clear_buffers();
+        }
+        if id.raw() == dock_import_image_panel::IMPORT_IMAGE_PANEL_ID {
+            self.pending_image_import = None;
+            self.import_image_host.clear_buffers();
+        }
         if id.raw() == dock_import_pyxel_panel::IMPORT_PYXEL_PANEL_ID {
             self.pending_pyxel_import = None;
+            self.import_pyxel_host.clear_buffers();
+        }
+        if id.raw() == dock_img2pixel_panel::IMPORT_IMG2PIXEL_PANEL_ID {
+            self.img2pixel_host.borrow_mut().clear_buffers();
         }
         if id.raw() == dock_import_aseprite_panel::IMPORT_ASEPRITE_PANEL_ID {
             self.pending_aseprite_import = None;
+            self.import_aseprite_host.clear_buffers();
+        }
+        if id.raw() == dock_import_banner_panel::IMPORT_BANNER_PANEL_ID {
+            self.import_banner_host.borrow_mut().clear_buffers();
         }
     }
 
@@ -11754,18 +11791,14 @@ impl App {
         let Some(dir) = self.portable_autosaves_dir.clone() else {
             return 0;
         };
-        let dirty_tabs: Vec<(project::ProjectId, String, Document)> = self
+        let dirty_ids: Vec<project::ProjectId> = self
             .projects
             .tabs()
             .into_iter()
             .filter(|t| t.dirty)
-            .filter_map(|t| {
-                self.projects
-                    .session(t.id)
-                    .map(|s| (t.id, s.name.clone(), s.to_document()))
-            })
+            .map(|t| t.id)
             .collect();
-        if dirty_tabs.is_empty() {
+        if dirty_ids.is_empty() {
             self.last_portable_autosave = None;
             return 0;
         }
@@ -11779,15 +11812,23 @@ impl App {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let mut saved = 0usize;
-        for (idx, (_id, name, doc)) in dirty_tabs.into_iter().enumerate() {
-            let stem = sanitize_autosave_stem(&name);
+        for (idx, id) in dirty_ids.into_iter().enumerate() {
+            let Some((stem, doc)) = self
+                .projects
+                .session(id)
+                .map(|s| (sanitize_autosave_stem(&s.name), s.to_document()))
+            else {
+                continue;
+            };
             let file_name = if idx == 0 {
                 format!("{stem}_autosave_{unix_secs}.pyxross")
             } else {
                 format!("{stem}_autosave_{unix_secs}_{idx}.pyxross")
             };
             let target = dir.join(file_name);
-            match save_document_file(&doc, &target) {
+            let res = save_document_file(&doc, &target);
+            drop(doc);
+            match res {
                 Ok(()) => {
                     prune_portable_autosaves(&dir, &stem, MAX_PORTABLE_AUTOSAVES_PER_PROJECT);
                     saved += 1;
@@ -11998,7 +12039,6 @@ impl App {
         let sheet_rect = Rect2i::new(0, 0, sheet.canvas_w as i32, sheet.canvas_h as i32);
         let selection = Selection::capture(&sheet_buffer, sheet_rect)
             .ok_or_else(|| "Failed to capture imported selection".to_string())?;
-        let sheet_bytes = sheet_buffer.as_bytes().to_vec();
         // A NEW document sized exactly to the sheet, named after the file's
         // stem — the create-document creation+activation flow, birebir
         // (the tab bar follows `projects.tabs()`). Everything fallible has
@@ -12020,7 +12060,7 @@ impl App {
                 .layers
                 .active_layer_mut()
                 .buffer
-                .blit_region(sheet_rect, &sheet_bytes)
+                .blit_region(sheet_rect, sheet_buffer.as_bytes())
             {
                 return Err("Failed to stage imported layer".to_string());
             }
@@ -12114,7 +12154,6 @@ impl App {
         let sheet_rect = Rect2i::new(0, 0, canvas_w as i32, canvas_h as i32);
         let selection = Selection::capture(&sheet_buffer, sheet_rect)
             .ok_or_else(|| "Failed to capture imported selection".to_string())?;
-        let sheet_bytes = sheet_buffer.as_bytes().to_vec();
         // A NEW document sized exactly to the grid, named after the file's
         // stem — the create-document creation+activation flow, birebir.
         // Everything fallible has already run; the writes below cannot fail.
@@ -12136,7 +12175,7 @@ impl App {
                 .layers
                 .active_layer_mut()
                 .buffer
-                .blit_region(sheet_rect, &sheet_bytes)
+                .blit_region(sheet_rect, sheet_buffer.as_bytes())
             {
                 return Err("Failed to stage imported layer".to_string());
             }
@@ -12430,10 +12469,12 @@ impl App {
             match event {
                 dock_import_pyxel_panel::ImportPyxelEvent::Cancel => {
                     self.pending_pyxel_import = None;
+                    self.import_pyxel_host.clear_buffers();
                     let _ = self.panel_dock.remove_spec(panel_id);
                 }
                 dock_import_pyxel_panel::ImportPyxelEvent::Back => {
                     self.pending_pyxel_import = None;
+                    self.import_pyxel_host.clear_buffers();
                     let _ = self.panel_dock.remove_spec(panel_id);
                     self.open_file_chooser(
                         dock_file_chooser_panel::FileChooserMode::ImportPyxel,
@@ -12471,6 +12512,7 @@ impl App {
                         let name = self.projects.current().name.clone();
                         self.show_status_toast(format!("{name} imported."));
                     }
+                    self.import_pyxel_host.clear_buffers();
                     let _ = self.panel_dock.remove_spec(panel_id);
                 }
             }
@@ -12620,10 +12662,12 @@ impl App {
             match event {
                 dock_img2pixel_panel::Img2PixelEvent::Cancel => {
                     self.remember_img2pixel_last_preset();
+                    self.img2pixel_host.borrow_mut().clear_buffers();
                     let _ = self.panel_dock.remove_spec(panel_id);
                 }
                 dock_img2pixel_panel::Img2PixelEvent::Back => {
                     self.remember_img2pixel_last_preset();
+                    self.img2pixel_host.borrow_mut().clear_buffers();
                     let _ = self.panel_dock.remove_spec(panel_id);
                     self.open_file_chooser(
                         dock_file_chooser_panel::FileChooserMode::ImportImage2Pixel,
@@ -12685,6 +12729,7 @@ impl App {
                     self.canvas_cache_token = None;
                     self.update_title();
                     self.show_status_toast(format!("{name} imported."));
+                    self.img2pixel_host.borrow_mut().clear_buffers();
                     let _ = self.panel_dock.remove_spec(panel_id);
                 }
                 dock_img2pixel_panel::Img2PixelEvent::ImportToActiveLayer { output } => {
@@ -12703,6 +12748,7 @@ impl App {
                             self.show_status_toast("Imported to active layer.");
                         }
                     }
+                    self.img2pixel_host.borrow_mut().clear_buffers();
                     let _ = self.panel_dock.remove_spec(panel_id);
                 }
             }
@@ -12798,10 +12844,12 @@ impl App {
             match event {
                 dock_import_aseprite_panel::ImportAsepriteEvent::Cancel => {
                     self.pending_aseprite_import = None;
+                    self.import_aseprite_host.clear_buffers();
                     let _ = self.panel_dock.remove_spec(panel_id);
                 }
                 dock_import_aseprite_panel::ImportAsepriteEvent::Back => {
                     self.pending_aseprite_import = None;
+                    self.import_aseprite_host.clear_buffers();
                     let _ = self.panel_dock.remove_spec(panel_id);
                     self.open_file_chooser(
                         dock_file_chooser_panel::FileChooserMode::ImportAseprite,
@@ -12849,6 +12897,7 @@ impl App {
                             }
                         }
                     }
+                    self.import_aseprite_host.clear_buffers();
                     let _ = self.panel_dock.remove_spec(panel_id);
                 }
             }
@@ -36974,5 +37023,188 @@ mod tests {
             let px = out.get_pixel(0, 0).unwrap();
             assert_eq!(px.a, 255, "opaque backdrop stays opaque for {mode:?}");
         }
+    }
+
+    #[test]
+    fn close_panel_clears_pending_imports_and_all_import_host_buffers() {
+        let mut app = App::new_empty();
+
+        // GIF import
+        let gif_bytes = encode_gif(&[GifFrameInput {
+            width: 4,
+            height: 4,
+            rgba: vec![255; 4 * 4 * 4],
+            delay_ms: 100,
+        }])
+        .unwrap();
+        let gif_file = TempFile::new("close_test.gif", &gif_bytes);
+        app.file_import_gif_pick(gif_file.path());
+        app.import_gif_host.view.borrow_mut().line_length_text = "3".to_owned();
+        assert!(app.pending_gif_import.is_some());
+        assert!(!app.import_gif_host.view.borrow().preview_frames.is_empty());
+        app.close_panel(panel_dock::PanelId::new(
+            dock_import_gif_panel::IMPORT_GIF_PANEL_ID,
+        ));
+        assert!(app.pending_gif_import.is_none());
+        assert!(app.import_gif_host.view.borrow().preview_frames.is_empty());
+        assert_eq!(app.import_gif_host.view.borrow().line_length_text, "3");
+
+        // Image import
+        let png_bytes = encode_png(8, 8, &vec![255; 8 * 8 * 4]).unwrap();
+        let png_file = TempFile::new("close_test.png", &png_bytes);
+        app.file_import_png_pick(png_file.path());
+        assert!(app.pending_image_import.is_some());
+        assert!(app.import_image_host.view.borrow().preview_rgba.is_some());
+        app.close_panel(panel_dock::PanelId::new(
+            dock_import_image_panel::IMPORT_IMAGE_PANEL_ID,
+        ));
+        assert!(app.pending_image_import.is_none());
+        assert!(app.import_image_host.view.borrow().preview_rgba.is_none());
+        assert_eq!(app.import_image_host.view.borrow().pixels_x_text, "8");
+
+        // Pyxel import
+        let pyxel_path = std::env::temp_dir().join(format!(
+            "pyxross_close_test_{}.pyxel",
+            std::process::id()
+        ));
+        std::fs::write(&pyxel_path, crate::core::pyxel::tests::synthetic_example_pyxel_bytes())
+            .unwrap();
+        app.file_import_pyxel_pick(&pyxel_path);
+        let _ = std::fs::remove_file(&pyxel_path);
+        assert!(app.pending_pyxel_import.is_some());
+        assert!(!app.import_pyxel_host.view.borrow().preview_rgba.is_empty());
+        app.close_panel(panel_dock::PanelId::new(
+            dock_import_pyxel_panel::IMPORT_PYXEL_PANEL_ID,
+        ));
+        assert!(app.pending_pyxel_import.is_none());
+        assert!(app.import_pyxel_host.view.borrow().preview_rgba.is_empty());
+
+        // Img2Pixel
+        app.img2pixel_host.borrow_mut().seed(
+            "Img2Pix".to_owned(),
+            16,
+            16,
+            vec![128; 16 * 16 * 4],
+            Vec::new(),
+            false,
+        );
+        app.img2pixel_host.borrow_mut().params.target_width = 12;
+        app.close_panel(panel_dock::PanelId::new(
+            dock_img2pixel_panel::IMPORT_IMG2PIXEL_PANEL_ID,
+        ));
+        assert_eq!(app.img2pixel_host.borrow().src_rgba.len(), 4);
+        assert_eq!(app.img2pixel_host.borrow().params.target_width, 12);
+
+        // Aseprite import
+        app.open_import_aseprite_panel(
+            PathBuf::from("test.ase"),
+            crate::core::aseprite::ParsedAseprite {
+                frame_w: 8,
+                frame_h: 8,
+                layers: Vec::new(),
+                frames: Vec::new(),
+                tags: Vec::new(),
+                palette: None,
+            },
+        );
+        assert!(app.pending_aseprite_import.is_some());
+        assert!(app.import_aseprite_host.view.borrow().parsed.is_some());
+        app.close_panel(panel_dock::PanelId::new(
+            dock_import_aseprite_panel::IMPORT_ASEPRITE_PANEL_ID,
+        ));
+        assert!(app.pending_aseprite_import.is_none());
+        assert!(app.import_aseprite_host.view.borrow().parsed.is_none());
+        assert!(app.import_aseprite_host.view.borrow().preview_rgba.is_empty());
+
+        // Banner import
+        app.import_banner_host.borrow_mut().seed(
+            "my_banner".to_owned(),
+            32,
+            8,
+            vec![200; 32 * 8 * 4],
+        );
+        app.close_panel(panel_dock::PanelId::new(
+            dock_import_banner_panel::IMPORT_BANNER_PANEL_ID,
+        ));
+        assert_eq!(app.import_banner_host.borrow().src_rgba.len(), 4);
+        assert_eq!(app.import_banner_host.borrow().banner_name, "my_banner");
+    }
+
+    #[test]
+    fn banner_picker_close_and_select_clear_banner_thumb_cache() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_canvas(&ctx);
+        app.ctx = ctx.clone();
+
+        let tex = ctx.load_texture(
+            "banner-thumb-test-1",
+            egui::ColorImage::from_rgba_unmultiplied([4, 2], &vec![255; 4 * 2 * 4]),
+            egui::TextureOptions::NEAREST,
+        );
+        let tex_id = tex.id();
+        app.banner_thumb_cache
+            .push(("b1.png".to_owned(), tex, [4, 2]));
+        app.banner_picker_host.set_items(
+            vec![dock_banner_picker_panel::BannerThumbItem {
+                name: "b1.png".to_owned(),
+                texture: tex_id,
+                size: [4, 2],
+            }],
+            None,
+        );
+        app.close_panel(panel_dock::PanelId::new(
+            dock_banner_picker_panel::BANNER_PICKER_PANEL_ID,
+        ));
+        assert!(app.banner_thumb_cache.is_empty());
+        assert!(app.banner_picker_host.items.borrow().is_empty());
+
+        // Also cleared on BannerPickerEvent::Selected
+        let tex2 = ctx.load_texture(
+            "banner-thumb-test-2",
+            egui::ColorImage::from_rgba_unmultiplied([4, 2], &vec![255; 4 * 2 * 4]),
+            egui::TextureOptions::NEAREST,
+        );
+        let tex2_id = tex2.id();
+        app.banner_thumb_cache
+            .push(("b2.png".to_owned(), tex2, [4, 2]));
+        app.banner_picker_host.set_items(
+            vec![dock_banner_picker_panel::BannerThumbItem {
+                name: "b2.png".to_owned(),
+                texture: tex2_id,
+                size: [4, 2],
+            }],
+            None,
+        );
+        app.banner_picker_host
+            .events
+            .borrow_mut()
+            .push(dock_banner_picker_panel::BannerPickerEvent::Selected(None));
+        app.drain_banner_picker_events();
+        assert!(app.banner_thumb_cache.is_empty());
+        assert!(app.banner_picker_host.items.borrow().is_empty());
+    }
+
+    #[test]
+    fn invalidate_host_project_cache_clears_onion_textures() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_canvas(&ctx);
+        app.ctx = ctx.clone();
+
+        let t1 = ctx.load_texture(
+            "onion-layer-test",
+            egui::ColorImage::from_rgba_unmultiplied([2, 2], &vec![255; 2 * 2 * 4]),
+            egui::TextureOptions::NEAREST,
+        );
+        let t2 = ctx.load_texture(
+            "onion-behind-test",
+            egui::ColorImage::from_rgba_unmultiplied([2, 2], &vec![255; 2 * 2 * 4]),
+            egui::TextureOptions::NEAREST,
+        );
+        app.onion_layer_texture = Some(((LayerId::new(1), 0, 0, 1), t1));
+        app.onion_behind_texture = Some((1, t2));
+
+        app.invalidate_host_project_cache();
+        assert!(app.onion_layer_texture.is_none());
+        assert!(app.onion_behind_texture.is_none());
     }
 }

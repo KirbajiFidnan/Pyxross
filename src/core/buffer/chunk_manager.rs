@@ -8,6 +8,11 @@ use crate::core::math::Rect2i;
 /// Side length of each square chunk in pixels.
 pub const CHUNK_SIZE: usize = 256;
 
+/// Maximum unmaterialized grid span iterated in a single `mark_dirty` call;
+/// larger rects only update already-materialized chunks so sparse huge canvases
+/// cannot spin trillions of iterations.
+const MAX_DIRTY_CHUNKS_PER_MARK: usize = 65_536;
+
 /// Manages a canvas as a grid of [`PixelBuffer`] pages, each at most
 /// `CHUNK_SIZE × CHUNK_SIZE` pixels.  Chunks are lazily allocated — a `None`
 /// slot means nothing has been drawn there yet.  Dirty-rect tracking records
@@ -61,9 +66,13 @@ impl ChunkManager {
         self.chunks_per_row.checked_mul(self.chunks_per_col)
     }
 
-    /// Row-major index for chunk grid position `(cx, cy)`.
-    pub fn chunk_idx(&self, cx: usize, cy: usize) -> usize {
-        cy.saturating_mul(self.chunks_per_row).saturating_add(cx)
+    /// Row-major index for chunk grid position `(cx, cy)`, or `None` if out
+    /// of bounds or if the linear index would overflow `usize`.
+    pub fn chunk_idx(&self, cx: usize, cy: usize) -> Option<usize> {
+        if cx >= self.chunks_per_row || cy >= self.chunks_per_col {
+            return None;
+        }
+        cy.checked_mul(self.chunks_per_row)?.checked_add(cx)
     }
 
     /// Returns the chunk that contains canvas coordinate `(x, y)`, or `None`
@@ -74,7 +83,7 @@ impl ChunkManager {
         }
         let cx = x / CHUNK_SIZE;
         let cy = y / CHUNK_SIZE;
-        let idx = self.chunk_idx(cx, cy);
+        let idx = self.chunk_idx(cx, cy)?;
         self.chunks.get(&idx)
     }
 
@@ -86,7 +95,7 @@ impl ChunkManager {
         }
         let cx = x / CHUNK_SIZE;
         let cy = y / CHUNK_SIZE;
-        let idx = self.chunk_idx(cx, cy);
+        let idx = self.chunk_idx(cx, cy)?;
         self.materialize(idx, cx, cy);
         self.chunks.get_mut(&idx)
     }
@@ -137,9 +146,37 @@ impl ChunkManager {
         let cx_max = ((clipped.right() as usize - 1) / CHUNK_SIZE).min(cx_max);
         let cy_max = ((clipped.bottom() as usize - 1) / CHUNK_SIZE).min(cy_max);
 
+        let nx = cx_max - cx_min + 1;
+        let ny = cy_max - cy_min + 1;
+        let within_budget = nx
+            .checked_mul(ny)
+            .is_some_and(|n| n <= MAX_DIRTY_CHUNKS_PER_MARK);
+
+        if !within_budget {
+            let chunk_indices: Vec<usize> = self.chunks.keys().copied().collect();
+            for idx in chunk_indices {
+                let cy = idx / self.chunks_per_row;
+                let cx = idx % self.chunks_per_row;
+                if cx < cx_min || cx > cx_max || cy < cy_min || cy > cy_max {
+                    continue;
+                }
+                let intersection = clipped.intersection(self.chunk_rect_raw(cx, cy));
+                if intersection.is_empty() {
+                    continue;
+                }
+                self.dirty
+                    .entry(idx)
+                    .and_modify(|existing| *existing = existing.union(intersection))
+                    .or_insert(intersection);
+            }
+            return;
+        }
+
         for cy in cy_min..=cy_max {
             for cx in cx_min..=cx_max {
-                let idx = self.chunk_idx(cx, cy);
+                let Some(idx) = self.chunk_idx(cx, cy) else {
+                    continue;
+                };
                 let chunk_rect = self.chunk_rect_raw(cx, cy);
                 let intersection = clipped.intersection(chunk_rect);
                 if intersection.is_empty() {
@@ -246,10 +283,10 @@ mod tests {
         assert_eq!(mgr.chunks_per_row(), 2);
         assert_eq!(mgr.chunk_count(), 4);
 
-        assert_eq!(mgr.chunk_idx(0, 0), 0);
-        assert_eq!(mgr.chunk_idx(1, 0), 1);
-        assert_eq!(mgr.chunk_idx(0, 1), 2);
-        assert_eq!(mgr.chunk_idx(1, 1), 3);
+        assert_eq!(mgr.chunk_idx(0, 0), Some(0));
+        assert_eq!(mgr.chunk_idx(1, 0), Some(1));
+        assert_eq!(mgr.chunk_idx(0, 1), Some(2));
+        assert_eq!(mgr.chunk_idx(1, 1), Some(3));
     }
 
     // ── Edge chunk sizing ─────────────────────────────────────────────
@@ -444,7 +481,7 @@ mod tests {
         assert_eq!(mgr.chunk_count(), 4 * 3);
 
         // Bottom-right corner chunk
-        let idx = mgr.chunk_idx(3, 2);
+        let idx = mgr.chunk_idx(3, 2).unwrap();
         assert_eq!(mgr.chunk_rect(idx), Some(Rect2i::new(768, 512, 256, 256)));
     }
 
@@ -463,5 +500,32 @@ mod tests {
         assert_eq!(mgr.chunk_count(), usize::MAX);
         assert_eq!(mgr.try_chunk_count(), None);
         assert!(mgr.get_chunk(0).is_none());
+    }
+
+    #[test]
+    fn chunk_idx_overflow_and_bounds_return_none_without_aliasing() {
+        let mgr = ChunkManager::new(usize::MAX, usize::MAX);
+        assert_eq!(mgr.chunk_idx(0, 0), Some(0));
+        assert_eq!(mgr.chunk_idx(1, 0), Some(1));
+        assert_eq!(mgr.chunk_idx(0, 1000), None);
+        assert_eq!(mgr.chunk_idx(usize::MAX, usize::MAX), None);
+
+        let small = ChunkManager::new(300, 300);
+        assert_eq!(small.chunk_idx(2, 0), None);
+        assert_eq!(small.chunk_idx(0, 2), None);
+    }
+
+    #[test]
+    fn mark_dirty_huge_rect_on_sparse_canvas_is_bounded_and_safe() {
+        let mut mgr = ChunkManager::new(usize::MAX, usize::MAX);
+        // Unmaterialized sparse huge canvas: huge rect completes immediately with 0 dirty chunks.
+        mgr.mark_dirty(Rect2i::new(0, 0, i32::MAX, i32::MAX));
+        assert_eq!(mgr.iter_dirty_chunks().count(), 0);
+
+        // Materialize chunk (0, 0) and re-mark huge rect: only materialized chunk is dirtied.
+        assert!(mgr.chunk_at_mut(10, 10).is_some());
+        mgr.mark_dirty(Rect2i::new(0, 0, i32::MAX, i32::MAX));
+        let dirty: Vec<_> = mgr.iter_dirty_chunks().collect();
+        assert_eq!(dirty, vec![(0, Rect2i::new(0, 0, 256, 256))]);
     }
 }

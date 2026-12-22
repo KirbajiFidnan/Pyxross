@@ -1,11 +1,11 @@
-//! Undo system — reverse-delta commands, composite commands, unbounded stack.
+//! Undo system — reverse-delta commands, composite commands, bounded stack.
 //!
 //! Every mutation is captured as a reverse-delta: the before and after RGBA8
 //! bytes of the affected region of a specific layer.  One undo step corresponds
 //! to one user gesture (stroke, fill, move).  `CompositeCommand` groups child
 //! commands so that a single gesture that touches multiple layers or regions
-//! still rolls back in one step.  The `UndoStack` is unbounded (no capacity
-//! limit) per D13/D45.
+//! still rolls back in one step.  `UndoStack` bounds retained history by both
+//! step count and approximate byte memory.
 
 use std::any::Any;
 
@@ -50,10 +50,22 @@ impl<'a> CommandContext<'a> {
 /// `true` on success, `false` when the command is already in the target state
 /// (idempotent no-op), the layer it targets no longer exists, or the region is
 /// invalid.
+/// Default maximum number of undo steps retained by [`UndoStack::new`].
+pub const DEFAULT_MAX_UNDO_STEPS: usize = 256;
+
+/// Default maximum approximate byte budget (512 MiB) retained on the undo stack
+/// by [`UndoStack::new`].
+pub const DEFAULT_MAX_UNDO_BYTES: usize = 512 * 1024 * 1024;
+
 pub trait Command: Any {
     fn name(&self) -> &str;
     fn undo(&mut self, context: &mut CommandContext) -> bool;
     fn redo(&mut self, context: &mut CommandContext) -> bool;
+    /// Approximate memory footprint (in bytes) of this command and its owned
+    /// pixel/structural payloads.
+    fn approx_bytes(&self) -> usize {
+        64
+    }
     /// Type-erased access for downcasting (undo-coalescing in layer_commands.rs).
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
@@ -136,6 +148,12 @@ impl ReverseDeltaCommand {
 impl Command for ReverseDeltaCommand {
     fn name(&self) -> &str {
         self.name
+    }
+
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.before.len())
+            .saturating_add(self.after.len())
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -243,6 +261,14 @@ impl Command for CompositeCommand {
         self.name
     }
 
+    fn approx_bytes(&self) -> usize {
+        self.commands
+            .iter()
+            .fold(std::mem::size_of::<Self>(), |acc, cmd| {
+                acc.saturating_add(cmd.approx_bytes())
+            })
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -339,6 +365,21 @@ impl Command for TilemapEditCommand {
         "Tile"
     }
 
+    fn approx_bytes(&self) -> usize {
+        let diffs_bytes = self
+            .diffs
+            .len()
+            .saturating_mul(std::mem::size_of::<((u32, u32), Option<TileCell>, Option<TileCell>)>());
+        let delta_bytes = self.buffer_deltas.iter().fold(0usize, |acc, (_, b, a)| {
+            acc.saturating_add(std::mem::size_of::<(Rect2i, Vec<u8>, Vec<u8>)>())
+                .saturating_add(b.len())
+                .saturating_add(a.len())
+        });
+        std::mem::size_of::<Self>()
+            .saturating_add(diffs_bytes)
+            .saturating_add(delta_bytes)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -431,6 +472,16 @@ impl Command for TilePixelEditCommand {
         "Tile Edit"
     }
 
+    fn approx_bytes(&self) -> usize {
+        let diffs_bytes = self.diffs.iter().fold(0usize, |acc, d| {
+            acc.saturating_add(std::mem::size_of::<TilePixelDiff>())
+                .saturating_add(d.pixels.len().saturating_mul(std::mem::size_of::<(u32, u32)>()))
+                .saturating_add(d.before.len())
+                .saturating_add(d.after.len())
+        });
+        std::mem::size_of::<Self>().saturating_add(diffs_bytes)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -489,11 +540,15 @@ impl Command for TilePixelEditCommand {
 // UndoStack
 // ---------------------------------------------------------------------------
 
-/// Unbounded undo/redo stack.  Each entry is one user gesture (possibly a
-/// `CompositeCommand`).  Pushing a new command clears the redo list.
+/// Bounded undo/redo stack.  Each entry is one user gesture (possibly a
+/// `CompositeCommand`).  Pushing a new command clears the redo list and evicts
+/// the oldest undo entries when step count or byte limits are exceeded, always
+/// retaining at least the newest command.
 pub struct UndoStack {
     undo: Vec<Box<dyn Command>>,
     redo: Vec<Box<dyn Command>>,
+    max_steps: usize,
+    max_bytes: usize,
 }
 
 impl Default for UndoStack {
@@ -575,10 +630,33 @@ impl Command for SelectionCommand {
 
 impl UndoStack {
     pub fn new() -> Self {
+        Self::with_limits(DEFAULT_MAX_UNDO_STEPS, DEFAULT_MAX_UNDO_BYTES)
+    }
+
+    /// Create an undo stack bounded by `max_steps` entries and `max_bytes`
+    /// approximate memory on the undo history (at least the single newest
+    /// command is always kept even if it alone exceeds `max_bytes`).
+    pub fn with_limits(max_steps: usize, max_bytes: usize) -> Self {
         Self {
             undo: Vec::new(),
             redo: Vec::new(),
+            max_steps,
+            max_bytes,
         }
+    }
+
+    /// Approximate total byte footprint of all commands currently held across
+    /// both the `undo` and `redo` stacks.
+    pub fn approx_bytes(&self) -> usize {
+        let undo_bytes = self
+            .undo
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.approx_bytes()));
+        let redo_bytes = self
+            .redo
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.approx_bytes()));
+        undo_bytes.saturating_add(redo_bytes)
     }
 
     pub fn can_undo(&self) -> bool {
@@ -599,10 +677,32 @@ impl UndoStack {
 
     /// Push a command that is expected to be in its "done" state (i.e. redo has
     /// been applied).  Clears the redo stack because a new gesture invalidates
-    /// future redo history.
+    /// future redo history, then evicts oldest undo entries if step or byte
+    /// limits are exceeded (always keeping at least the newest command).
     pub fn push(&mut self, cmd: Box<dyn Command>) {
         self.redo.clear();
         self.undo.push(cmd);
+        self.enforce_limits();
+    }
+
+    fn enforce_limits(&mut self) {
+        if self.undo.len() <= 1 {
+            return;
+        }
+        let mut total_undo_bytes = self
+            .undo
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.approx_bytes()));
+        let mut evict = 0usize;
+        while self.undo.len() - evict > 1
+            && (self.undo.len() - evict > self.max_steps || total_undo_bytes > self.max_bytes)
+        {
+            total_undo_bytes = total_undo_bytes.saturating_sub(self.undo[evict].approx_bytes());
+            evict += 1;
+        }
+        if evict > 0 {
+            self.undo.drain(0..evict);
+        }
     }
 
     /// Pop the top undo command, call `undo(context)`.  On success the command
@@ -713,6 +813,22 @@ impl Command for ResizeCanvasCommand {
         self.name
     }
 
+    fn approx_bytes(&self) -> usize {
+        let before_layers_bytes = self
+            .before_layers
+            .iter()
+            .fold(0usize, |acc, l| acc.saturating_add(approx_layer_bytes(l)));
+        let after_layers_bytes = self
+            .after_layers
+            .iter()
+            .fold(0usize, |acc, l| acc.saturating_add(approx_layer_bytes(l)));
+        std::mem::size_of::<Self>()
+            .saturating_add(before_layers_bytes)
+            .saturating_add(after_layers_bytes)
+            .saturating_add(approx_palette_bytes(&self.before_palette))
+            .saturating_add(approx_palette_bytes(&self.after_palette))
+    }
+
     fn undo(&mut self, context: &mut CommandContext) -> bool {
         if self.undone {
             return false;
@@ -798,17 +914,25 @@ impl DeltaRecorder {
         })
     }
 
-    /// Build a `ReverseDeltaCommand` using the captured `before` and the
-    /// current buffer state as `after`.
+    /// Build a `ReverseDeltaCommand` shrinking `self.region` to the tight
+    /// bounding box of pixels that actually changed between `begin` and now.
+    ///
+    /// If no pixel changed inside `self.region`, a 1×1 sub-rect at
+    /// `(self.region.x, self.region.y)` with its 4 before/after bytes is stored
+    /// so the returned `ReverseDeltaCommand` always owns a valid non-empty
+    /// region.
     pub fn finish(&self, buf: &PixelBuffer) -> ReverseDeltaCommand {
+        if !is_valid_region(buf, self.region) {
+            return ReverseDeltaCommand::new(
+                self.name,
+                self.layer,
+                self.region,
+                self.before.clone(),
+                Vec::new(),
+            );
+        }
         let after = capture_region(buf, self.region);
-        ReverseDeltaCommand::new(
-            self.name,
-            self.layer,
-            self.region,
-            self.before.clone(),
-            after,
-        )
+        tight_reverse_delta(self.name, self.layer, self.region, &self.before, &after)
     }
 
     pub fn region(&self) -> Rect2i {
@@ -838,6 +962,91 @@ fn is_valid_region(buf: &PixelBuffer, region: Rect2i) -> bool {
         && !region.is_empty()
         && (region.x as usize) + (region.w as usize) <= buf.width()
         && (region.y as usize) + (region.h as usize) <= buf.height()
+}
+
+/// Approximate memory footprint of a single [`crate::core::model::Layer`] snapshot.
+pub(crate) fn approx_layer_bytes(layer: &crate::core::model::Layer) -> usize {
+    let tilemap_bytes = layer.tilemap.as_ref().map_or(0, |tm| {
+        (tm.cols as usize)
+            .saturating_mul(tm.rows as usize)
+            .saturating_mul(std::mem::size_of::<Option<TileCell>>())
+            .saturating_add(std::mem::size_of_val(tm))
+    });
+    let cache_bytes = layer
+        .tilemap_cache
+        .try_borrow()
+        .ok()
+        .and_then(|c| c.as_ref().map(|rc| rc.buffer.as_bytes().len()))
+        .unwrap_or(0);
+    std::mem::size_of::<crate::core::model::Layer>()
+        .saturating_add(layer.name.len())
+        .saturating_add(layer.buffer.as_bytes().len())
+        .saturating_add(tilemap_bytes)
+        .saturating_add(cache_bytes)
+}
+
+fn approx_palette_bytes(palette: &TilePalette) -> usize {
+    palette.tiles.iter().fold(std::mem::size_of::<TilePalette>(), |acc, t| {
+        acc.saturating_add(std::mem::size_of_val(t))
+            .saturating_add(t.pixels.len())
+    })
+}
+
+/// Shrinks `(region, before, after)` to the tightest changed pixel bounding
+/// box, falling back to a 1×1 sub-rect at `(region.x, region.y)` when zero
+/// pixels changed so the command remains a valid non-empty delta.
+pub(crate) fn tight_reverse_delta(
+    name: &'static str,
+    layer: LayerId,
+    region: Rect2i,
+    before: &[u8],
+    after: &[u8],
+) -> ReverseDeltaCommand {
+    if region.is_empty() {
+        return ReverseDeltaCommand::new(name, layer, region, before.to_vec(), after.to_vec());
+    }
+    let rw = region.w as usize;
+    let rh = region.h as usize;
+    let Some(expected_len) = rw.checked_mul(rh).and_then(|n| n.checked_mul(4)) else {
+        return ReverseDeltaCommand::new(name, layer, region, before.to_vec(), after.to_vec());
+    };
+    if before.len() != expected_len || after.len() != expected_len {
+        return ReverseDeltaCommand::new(name, layer, region, before.to_vec(), after.to_vec());
+    }
+
+    let mut changed_bounds: Option<(usize, usize, usize, usize)> = None;
+    for y in 0..rh {
+        let row_off = y * rw * 4;
+        for x in 0..rw {
+            let off = row_off + x * 4;
+            if before[off..off + 4] != after[off..off + 4] {
+                changed_bounds = Some(match changed_bounds {
+                    Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1)),
+                    None => (x, y, x + 1, y + 1),
+                });
+            }
+        }
+    }
+
+    let (x0, y0, x1, y1) = changed_bounds.unwrap_or((0, 0, 1, 1));
+    let sub_w = x1 - x0;
+    let sub_h = y1 - y0;
+    let tight_rect = Rect2i::new(
+        region.x + x0 as i32,
+        region.y + y0 as i32,
+        sub_w as i32,
+        sub_h as i32,
+    );
+    let row_bytes = sub_w * 4;
+    let mut tight_before = Vec::with_capacity(sub_h * row_bytes);
+    let mut tight_after = Vec::with_capacity(sub_h * row_bytes);
+    for y in y0..y1 {
+        let start = (y * rw + x0) * 4;
+        let end = start + row_bytes;
+        tight_before.extend_from_slice(&before[start..end]);
+        tight_after.extend_from_slice(&after[start..end]);
+    }
+    ReverseDeltaCommand::new(name, layer, tight_rect, tight_before, tight_after)
 }
 
 /// Efficiently copy the raw RGBA8 bytes of `region` from `buf`.
@@ -1559,6 +1768,117 @@ mod tests {
         assert_eq!(c.len(), 1);
 
         assert_eq!(c.name(), "Group");
+    }
+
+    #[test]
+    fn delta_recorder_finish_shrinks_to_tight_changed_bbox() {
+        let mut layers = LayerStack::new(64, 64);
+        let lid = layers.active_layer_id();
+        let region = Rect2i::new(0, 0, 64, 64);
+        let recorder =
+            DeltaRecorder::begin("Pixel", lid, &layers.active_layer().buffer, region).unwrap();
+
+        layers
+            .active_layer_mut()
+            .buffer
+            .set_pixel(17, 29, crate::core::color::Color::rgba(10, 20, 30, 255));
+
+        let mut cmd = recorder.finish(&layers.active_layer().buffer);
+        assert_eq!(cmd.region(), Rect2i::new(17, 29, 1, 1));
+        assert_eq!(cmd.before().len(), 4);
+        assert_eq!(cmd.after().len(), 4);
+        assert_eq!(cmd.after(), &[10, 20, 30, 255]);
+
+        assert!(cmd.undo(&mut ctx(&mut layers)));
+        assert_eq!(
+            layers.active_layer().buffer.get_pixel(17, 29),
+            Some(crate::core::color::Color::TRANSPARENT)
+        );
+        assert!(cmd.redo(&mut ctx(&mut layers)));
+        assert_eq!(
+            layers.active_layer().buffer.get_pixel(17, 29),
+            Some(crate::core::color::Color::rgba(10, 20, 30, 255))
+        );
+    }
+
+    #[test]
+    fn delta_recorder_finish_noop_falls_back_to_1x1_subrect() {
+        let mut layers = LayerStack::new(32, 32);
+        let lid = layers.active_layer_id();
+        let region = Rect2i::new(5, 7, 16, 16);
+        let recorder =
+            DeltaRecorder::begin("Noop", lid, &layers.active_layer().buffer, region).unwrap();
+
+        let mut cmd = recorder.finish(&layers.active_layer().buffer);
+        assert_eq!(cmd.region(), Rect2i::new(5, 7, 1, 1));
+        assert_eq!(cmd.before().len(), 4);
+        assert_eq!(cmd.after().len(), 4);
+        assert!(cmd.undo(&mut ctx(&mut layers)));
+        assert!(cmd.redo(&mut ctx(&mut layers)));
+    }
+
+    #[test]
+    fn undo_stack_with_limits_evicts_by_steps_and_bytes_and_keeps_newest() {
+        let layers = LayerStack::new(4, 4);
+        let lid = layers.active_layer_id();
+
+        // Step-count eviction: keep at most 2 steps.
+        let mut step_stack = UndoStack::with_limits(2, usize::MAX);
+        for tag in ["One", "Two", "Three"] {
+            step_stack.push(Box::new(ReverseDeltaCommand::new(
+                tag,
+                lid,
+                Rect2i::new(0, 0, 1, 1),
+                vec![0; 4],
+                vec![1; 4],
+            )));
+        }
+        assert_eq!(step_stack.undo_len(), 2);
+        assert_eq!(step_stack.top_undo_name(), Some("Three"));
+
+        // Byte-budget eviction: each 100-byte payload command is >100 bytes.
+        let small = ReverseDeltaCommand::new(
+            "Small",
+            lid,
+            Rect2i::new(0, 0, 5, 5),
+            vec![0; 100],
+            vec![1; 100],
+        );
+        let single_cmd_bytes = small.approx_bytes();
+        let mut byte_stack = UndoStack::with_limits(100, single_cmd_bytes + 32);
+        byte_stack.push(Box::new(small));
+        assert_eq!(byte_stack.undo_len(), 1);
+        byte_stack.push(Box::new(ReverseDeltaCommand::new(
+            "Second",
+            lid,
+            Rect2i::new(0, 0, 5, 5),
+            vec![0; 100],
+            vec![2; 100],
+        )));
+        // Two commands exceed the byte budget, so the oldest is evicted.
+        assert_eq!(byte_stack.undo_len(), 1);
+        assert_eq!(byte_stack.top_undo_name(), Some("Second"));
+        assert!(byte_stack.approx_bytes() <= single_cmd_bytes + 32);
+
+        // Even when a single command alone exceeds max_bytes, at least 1 newest
+        // command is retained.
+        let mut tiny_budget = UndoStack::with_limits(10, 8);
+        tiny_budget.push(Box::new(ReverseDeltaCommand::new(
+            "Older",
+            lid,
+            Rect2i::new(0, 0, 4, 4),
+            vec![0; 64],
+            vec![1; 64],
+        )));
+        tiny_budget.push(Box::new(ReverseDeltaCommand::new(
+            "NewestHuge",
+            lid,
+            Rect2i::new(0, 0, 4, 4),
+            vec![0; 64],
+            vec![2; 64],
+        )));
+        assert_eq!(tiny_budget.undo_len(), 1);
+        assert_eq!(tiny_budget.top_undo_name(), Some("NewestHuge"));
     }
 
     // -- Helper: read a region's bytes from a buffer ------------------------

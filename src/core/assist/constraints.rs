@@ -12,6 +12,8 @@ pub struct ClipMask {
     allowed: Vec<bool>,
 }
 
+const MAX_CLIP_MASK_PIXELS: usize = 67_108_864;
+
 impl ClipMask {
     /// Build a clip mask from an optional reference silhouette (dilated by `max_expand_px`
     /// in Chebyshev distance) minus an optional forbidden layer mask.
@@ -23,14 +25,20 @@ impl ClipMask {
     ) -> Self {
         let w = rect.w.max(0) as usize;
         let h = rect.h.max(0) as usize;
-        let mut allowed = vec![true; w * h];
-        if w == 0 || h == 0 {
+        let Some(total) = w.checked_mul(h).filter(|&n| n <= MAX_CLIP_MASK_PIXELS) else {
+            return Self {
+                rect: Rect2i::new(rect.x, rect.y, 0, 0),
+                allowed: Vec::new(),
+            };
+        };
+        let mut allowed = vec![true; total];
+        if total == 0 {
             return Self { rect, allowed };
         }
 
         if let Some(ref_buf) = reference {
-            let expand = max_expand_px.max(0);
-            let mut base = vec![false; w * h];
+            let expand = max_expand_px.clamp(0, 256);
+            let mut base = vec![false; total];
             for ly in 0..h {
                 let cy = rect.y + ly as i32;
                 for lx in 0..w {
@@ -180,5 +188,27 @@ mod tests {
         assert!(mask.allows(4, 4));
         assert!(!mask.allows(6, 5));
         assert!(!mask.allows(7, 5));
+    }
+
+    #[test]
+    fn clip_mask_guards_extreme_expand_and_oversized_rect() {
+        let mut ref_buf = PixelBuffer::new(8, 8);
+        ref_buf.set_pixel(4, 4, Color::WHITE);
+        // Negative expand (e.g. u32::MAX cast to i32 == -1) clamps to 0.
+        let mask_neg = ClipMask::build(
+            Rect2i::new(0, 0, 8, 8),
+            Some(&ref_buf),
+            u32::MAX as i32,
+            None,
+        );
+        assert!(mask_neg.allows(4, 4));
+        assert!(!mask_neg.allows(0, 0));
+
+        let mask_max = ClipMask::build(Rect2i::new(0, 0, 8, 8), Some(&ref_buf), i32::MAX, None);
+        assert!(mask_max.allows(0, 0));
+        assert!(mask_max.allows(7, 7));
+
+        let huge = ClipMask::build(Rect2i::new(0, 0, 100_000, 100_000), None, 0, None);
+        assert!(!huge.allows(0, 0));
     }
 }

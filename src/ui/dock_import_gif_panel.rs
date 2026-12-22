@@ -167,6 +167,16 @@ impl ImportGifHost {
     pub fn set_error(&mut self, msg: String) {
         self.view.borrow_mut().error = Some(msg);
     }
+
+    /// Drops retained decoded frame pixel buffers while keeping user-facing
+    /// row-length options intact.
+    pub fn clear_buffers(&mut self) {
+        let mut view = self.view.borrow_mut();
+        view.preview_frames = Vec::new();
+        view.error = None;
+        view.preview_generation = view.preview_generation.wrapping_add(1);
+        self.events.borrow_mut().clear();
+    }
 }
 
 /// Validation shared between the OK button and the tests: parse a `u32` row
@@ -1036,6 +1046,20 @@ mod tests {
         host.events.borrow_mut().push(ImportGifEvent::Cancel);
         assert_eq!(host.take_events().len(), 1);
         assert!(host.take_events().is_empty());
+    }
+
+    #[test]
+    fn clear_buffers_drops_preview_frames_while_preserving_options() {
+        let mut host = ImportGifHost::new();
+        host.seed(PathBuf::from("/tmp/a.gif"), 4, 8, 8, 4096);
+        host.view.borrow_mut().line_length_text = "3".to_owned();
+        host.view.borrow_mut().single_row_document = true;
+        host.set_preview_frames(vec![vec![255; 8 * 8 * 4]; 4]);
+        host.clear_buffers();
+        let v = host.view.borrow();
+        assert!(v.preview_frames.is_empty());
+        assert_eq!(v.line_length_text, "3");
+        assert!(v.single_row_document);
     }
 
     #[test]

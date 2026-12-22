@@ -13,7 +13,7 @@ use std::any::Any;
 
 use crate::core::layer_commands::LayerStackController;
 use crate::core::model::{Layer, LayerId, LayerStack};
-use crate::core::undo::{Command, CommandContext};
+use crate::core::undo::{approx_layer_bytes, Command, CommandContext};
 
 // ---------------------------------------------------------------------------
 // CreateGroupCommand
@@ -192,6 +192,21 @@ pub struct RemoveSubtreeCommand {
 impl Command for RemoveSubtreeCommand {
     fn name(&self) -> &str {
         "Remove Layer"
+    }
+
+    fn approx_bytes(&self) -> usize {
+        let layers_bytes = self
+            .removed
+            .iter()
+            .fold(0usize, |acc, l| acc.saturating_add(approx_layer_bytes(l)));
+        let tree_bytes = self
+            .before
+            .len()
+            .saturating_add(self.after.len())
+            .saturating_mul(std::mem::size_of::<(LayerId, Option<LayerId>)>());
+        std::mem::size_of::<Self>()
+            .saturating_add(layers_bytes)
+            .saturating_add(tree_bytes)
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -563,5 +578,19 @@ mod tests {
         assert_eq!(ctl.undo_len(), 5);
         assert_eq!(layers.len(), 1);
         assert_eq!(layers.active_layer_id(), root);
+    }
+
+    #[test]
+    fn remove_subtree_command_approx_bytes_accounts_for_all_removed_layers() {
+        let mut layers = LayerStack::new(64, 64);
+        let a = layers.add_layer("A");
+        let b = layers.add_layer("B");
+        let g = layers.create_group_around(&[a, b], "G").unwrap();
+        let mut stack = UndoStack::new();
+        let mut ctl = LayerStackController::new(&mut stack);
+
+        assert!(ctl.remove_subtree(&mut layers, g));
+        // Removed subtree owns group + 2 child layers (3 * 64x64x4 pixel bytes).
+        assert!(stack.approx_bytes() > 3 * 64 * 64 * 4);
     }
 }

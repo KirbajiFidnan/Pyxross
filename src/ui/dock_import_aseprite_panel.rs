@@ -237,6 +237,19 @@ impl ImportAsepriteHost {
     pub fn take_events(&self) -> Vec<ImportAsepriteEvent> {
         self.events.borrow_mut().drain(..).collect()
     }
+
+    /// Drops retained parsed Aseprite cels and preview pixel buffers while
+    /// preserving user-facing layout mode and split inputs.
+    pub fn clear_buffers(&self) {
+        let mut view = self.view.borrow_mut();
+        view.parsed = None;
+        view.preview_w = 0;
+        view.preview_h = 0;
+        view.preview_rgba = Vec::new();
+        view.error = None;
+        view.preview_generation = view.preview_generation.wrapping_add(1);
+        self.events.borrow_mut().clear();
+    }
 }
 
 struct ImportAsepriteComponent {
@@ -246,15 +259,13 @@ struct ImportAsepriteComponent {
 }
 
 impl ImportAsepriteComponent {
-    fn ensure_preview_texture(
-        &mut self,
-        ctx: &egui::Context,
-        view: &ImportAsepriteView,
-    ) -> Option<egui::TextureId> {
+    fn ensure_preview_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
+        let view = self.host.view.borrow();
         if view.preview_w == 0
             || view.preview_h == 0
             || view.preview_rgba.len() != view.preview_w * view.preview_h * 4
         {
+            self.preview_tex = None;
             return None;
         }
         if let Some((gen, tex)) = &self.preview_tex {
@@ -544,14 +555,13 @@ impl ImportAsepriteComponent {
             },
         );
 
-        let view_snap = self.host.view.borrow().clone();
+        let layout_mode = self.host.view.borrow().effective_layout_mode();
         ui.separator();
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.set_width(FORM_PANE_WIDTH);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let can_import =
-                    view_snap.effective_layout_mode().is_ok() && view_snap.parsed.is_some();
+                let can_import = layout_mode.is_ok();
                 if chrome
                     .button(
                         ui,
@@ -564,7 +574,7 @@ impl ImportAsepriteComponent {
                     )
                     .clicked()
                 {
-                    if let Ok(mode) = view_snap.effective_layout_mode() {
+                    if let Ok(mode) = layout_mode {
                         emitted = Some(ImportAsepriteEvent::Import(mode));
                     }
                 }
@@ -586,7 +596,7 @@ impl ImportAsepriteComponent {
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             emitted = Some(ImportAsepriteEvent::Cancel);
         } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-            if let Ok(mode) = view_snap.effective_layout_mode() {
+            if let Ok(mode) = layout_mode {
                 emitted = Some(ImportAsepriteEvent::Import(mode));
             }
         }
@@ -594,7 +604,15 @@ impl ImportAsepriteComponent {
     }
 
     fn draw_right_preview(&mut self, ui: &mut egui::Ui, chrome: &PanelChrome) {
-        let view_snap = self.host.view.borrow().clone();
+        let (preview_w, preview_h, preview_generation, preview_grid) = {
+            let view = self.host.view.borrow();
+            (
+                view.preview_w,
+                view.preview_h,
+                view.preview_generation,
+                view.preview_grid,
+            )
+        };
         let avail = ui.available_size();
         let (box_rect, _) =
             ui.allocate_exact_size(vec2(avail.x.max(140.0), avail.y.max(140.0)), egui::Sense::hover());
@@ -628,18 +646,17 @@ impl ImportAsepriteComponent {
             egui::FontId::proportional(12.0),
             ui.visuals().text_color(),
         );
-        if view_snap.preview_w > 0 && view_snap.preview_h > 0 {
+        if preview_w > 0 && preview_h > 0 {
             painter.text(
                 header_rect.right_center(),
                 egui::Align2::RIGHT_CENTER,
-                format!("{} × {} px", view_snap.preview_w, view_snap.preview_h),
+                format!("{} × {} px", preview_w, preview_h),
                 egui::FontId::proportional(11.0),
                 ui.visuals().weak_text_color(),
             );
         }
 
-        self.preview_viewport
-            .sync_generation(view_snap.preview_generation);
+        self.preview_viewport.sync_generation(preview_generation);
         let interact_resp = ui.interact(
             canvas_area,
             ui.id().with("import-aseprite-preview-viewport"),
@@ -648,8 +665,8 @@ impl ImportAsepriteComponent {
         self.preview_viewport
             .handle_interaction(ui, canvas_area, &interact_resp);
 
-        if let Some(tex_id) = self.ensure_preview_texture(ui.ctx(), &view_snap) {
-            let aspect = view_snap.preview_w as f32 / view_snap.preview_h.max(1) as f32;
+        if let Some(tex_id) = self.ensure_preview_texture(ui.ctx()) {
+            let aspect = preview_w as f32 / preview_h.max(1) as f32;
             let mut draw_w = canvas_area.width().max(1.0);
             let mut draw_h = draw_w / aspect;
             if draw_h > canvas_area.height().max(1.0) {
@@ -672,7 +689,7 @@ impl ImportAsepriteComponent {
             );
 
             // Overlay region split grid lines.
-            let (cols, rows) = view_snap.preview_grid;
+            let (cols, rows) = preview_grid;
             let grid_color = chrome.colors.selection_stroke_color32().gamma_multiply(0.55);
             let grid_stroke = egui::Stroke::new(1.0, grid_color);
             if cols > 1 {
@@ -804,5 +821,37 @@ mod tests {
             view.effective_layout_mode().unwrap(),
             AsepriteLayoutMode::SingleCanvas { px_w: 16, px_h: 16 }
         );
+    }
+
+    #[test]
+    fn clear_buffers_drops_parsed_and_preview_while_preserving_options() {
+        let host = ImportAsepriteHost::new();
+        {
+            let mut v = host.view.borrow_mut();
+            v.method = AsepriteImportMethod::SingleCanvas;
+            v.mode = AsepriteUiMode::RowLength;
+            v.line_length_text = "6".to_owned();
+            v.parsed = Some(ParsedAseprite {
+                frame_w: 16,
+                frame_h: 16,
+                layers: Vec::new(),
+                frames: Vec::new(),
+                tags: Vec::new(),
+                palette: None,
+            });
+            v.preview_w = 16;
+            v.preview_h = 16;
+            v.preview_rgba = vec![255; 16 * 16 * 4];
+            v.error = Some("stale".to_owned());
+        }
+        host.clear_buffers();
+        let v = host.view.borrow();
+        assert!(v.parsed.is_none());
+        assert_eq!((v.preview_w, v.preview_h), (0, 0));
+        assert!(v.preview_rgba.is_empty());
+        assert!(v.error.is_none());
+        assert_eq!(v.method, AsepriteImportMethod::SingleCanvas);
+        assert_eq!(v.mode, AsepriteUiMode::RowLength);
+        assert_eq!(v.line_length_text, "6");
     }
 }

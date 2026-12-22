@@ -27,6 +27,13 @@ use crate::core::tilemap::{Tile, TileCell, TileId, TileMap, TilePalette, TileSiz
 
 /// Upper bound on uncompressed bytes for any single ZIP entry in a `.pyxel` archive.
 const MAX_ZIP_ENTRY_BYTES: usize = 128 * 1024 * 1024;
+/// Cumulative uncompressed ZIP payload limit across all entries (512 MiB).
+const MAX_PYXEL_TOTAL_ZIP_BYTES: usize = 512 * 1024 * 1024;
+const MAX_PYXEL_CANVAS_DIM: usize = 16_384;
+const MAX_PYXEL_CANVAS_PIXELS: usize = 67_108_864;
+const MAX_PYXEL_TILE_DIM: u32 = 1024;
+const MAX_PYXEL_TILES: usize = 16_384;
+const MAX_PYXEL_ANIM_LENGTH: usize = 4_096;
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -328,17 +335,80 @@ pub fn import_pyxel_bytes(bytes: &[u8], fallback_name: &str) -> Result<PyxelImpo
 
     let width = doc.canvas.width;
     let height = doc.canvas.height;
-    if width == 0 || height == 0 {
-        return Err("Invalid .pyxel canvas dimensions".to_owned());
+    if width == 0
+        || height == 0
+        || width > MAX_PYXEL_CANVAS_DIM
+        || height > MAX_PYXEL_CANVAS_DIM
+    {
+        return Err(format!(
+            "Invalid .pyxel canvas dimensions: {width}x{height} (must be 1..={MAX_PYXEL_CANVAS_DIM})"
+        ));
     }
-    let tile_w = doc.canvas.tile_width.max(1);
-    let tile_h = doc.canvas.tile_height.max(1);
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| "Invalid .pyxel canvas dimensions overflow".to_owned())?;
+    if pixel_count > MAX_PYXEL_CANVAS_PIXELS {
+        return Err(format!(
+            "Invalid .pyxel canvas pixel count {pixel_count} exceeds limit ({MAX_PYXEL_CANVAS_PIXELS})"
+        ));
+    }
+    let tile_w = doc.canvas.tile_width;
+    let tile_h = doc.canvas.tile_height;
+    if tile_w == 0
+        || tile_h == 0
+        || tile_w > MAX_PYXEL_TILE_DIM
+        || tile_h > MAX_PYXEL_TILE_DIM
+    {
+        return Err(format!(
+            "Invalid .pyxel tile dimensions: {tile_w}x{tile_h} (must be 1..={MAX_PYXEL_TILE_DIM})"
+        ));
+    }
+    let num_tiles = doc.tileset.num_tiles;
+    if num_tiles > MAX_PYXEL_TILES {
+        return Err(format!(
+            "Invalid .pyxel tile count {num_tiles} exceeds limit ({MAX_PYXEL_TILES})"
+        ));
+    }
+    let tile_bytes_each = (tile_w as usize)
+        .checked_mul(tile_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Invalid .pyxel tile byte size overflow".to_owned())?;
+    if num_tiles
+        .checked_mul(tile_bytes_each)
+        .is_none_or(|total| total > MAX_PYXEL_TOTAL_ZIP_BYTES)
+    {
+        return Err("Invalid .pyxel tileset exceeds memory budget".to_owned());
+    }
+    let layer_bytes_each = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| "Invalid .pyxel layer byte size overflow".to_owned())?;
+    if doc
+        .canvas
+        .layers
+        .len()
+        .max(1)
+        .checked_mul(layer_bytes_each)
+        .is_none_or(|total| total > MAX_PYXEL_TOTAL_ZIP_BYTES)
+    {
+        return Err("Invalid .pyxel layers exceed memory budget".to_owned());
+    }
+    for anim in doc.animations.values() {
+        if anim.length > MAX_PYXEL_ANIM_LENGTH {
+            return Err(format!(
+                "Invalid .pyxel animation length {} exceeds limit ({MAX_PYXEL_ANIM_LENGTH})",
+                anim.length
+            ));
+        }
+        if anim.base_tile.checked_add(anim.length).is_none() {
+            return Err("Invalid .pyxel animation tile range overflow".to_owned());
+        }
+    }
+
     let tile_size = TileSize::new(tile_w, tile_h);
 
     // 1. Tileset: tile0.png .. tile{numTiles-1}.png
     let mut tile_palette = TilePalette::new();
     let mut pyxel_tile_to_id: HashMap<usize, TileId> = HashMap::new();
-    let num_tiles = doc.tileset.num_tiles;
     for idx in 0..num_tiles {
         let key = format!("tile{idx}.png");
         let pixels = if let Some(png_bytes) = entry_map.get(&key) {
@@ -549,7 +619,10 @@ pub fn import_pyxel_bytes(bytes: &[u8], fallback_name: &str) -> Result<PyxelImpo
         let mut seq = AnimationSequence::new(seq_name);
         let base_ms = anim.frame_duration.unwrap_or(default_base_ms).max(1);
         for f in 0..anim.length {
-            let tile_idx = anim.base_tile + f;
+            let tile_idx = anim
+                .base_tile
+                .checked_add(f)
+                .ok_or_else(|| "Invalid .pyxel animation tile index overflow".to_owned())?;
             let cx = (tile_idx as u32) % cols;
             let cy = (tile_idx as u32) / cols;
             let rect = Rect2i::new(
@@ -1009,6 +1082,9 @@ fn unpack_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     }
 
     let mut out = Vec::with_capacity(entry_count.min(4096));
+    let mut seen_local_offsets: HashSet<usize> = HashSet::with_capacity(entry_count.min(4096));
+    let mut seen_ranges: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut total_bytes: usize = 0;
     let mut cursor = cd_offset;
     for _ in 0..entry_count {
         let header_end = cursor
@@ -1050,6 +1126,9 @@ fn unpack_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             .and_then(|v| v.checked_add(comment_len))
             .ok_or_else(|| "Invalid ZIP: central directory cursor overflow".to_owned())?;
 
+        if !seen_local_offsets.insert(local_off) {
+            return Err("Invalid ZIP: duplicate local header offset".to_owned());
+        }
         let local_hdr_end = local_off
             .checked_add(30)
             .ok_or_else(|| "Invalid ZIP: local header offset overflow".to_owned())?;
@@ -1067,29 +1146,63 @@ fn unpack_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         let data_end = data_start
             .checked_add(comp_size)
             .ok_or_else(|| "Invalid ZIP: compressed payload overflow".to_owned())?;
+        if let Some((_, &prev_end)) = seen_ranges.range(..=local_off).next_back() {
+            if prev_end > local_off {
+                return Err("Invalid ZIP: overlapping local entry range".to_owned());
+            }
+        }
+        if let Some((&next_start, _)) = seen_ranges.range(local_off..).next() {
+            if data_end > next_start {
+                return Err("Invalid ZIP: overlapping local entry range".to_owned());
+            }
+        }
+        seen_ranges.insert(local_off, data_end);
+
         let comp_slice = bytes
             .get(data_start..data_end)
             .ok_or("Truncated ZIP entry payload")?;
 
+        let remaining_budget = MAX_PYXEL_TOTAL_ZIP_BYTES.saturating_sub(total_bytes);
+        let entry_limit = MAX_ZIP_ENTRY_BYTES.min(remaining_budget);
+
         let payload = match method {
-            0 => comp_slice.to_vec(),
+            0 => {
+                if comp_size != uncomp_size {
+                    return Err(format!("Invalid ZIP stored size mismatch for {name}"));
+                }
+                if comp_size > entry_limit {
+                    return Err(format!(
+                        "ZIP entry {name} exceeds {} byte limit",
+                        entry_limit
+                    ));
+                }
+                comp_slice.to_vec()
+            }
             8 => {
-                let mut decoder =
-                    DeflateDecoder::new(comp_slice).take((MAX_ZIP_ENTRY_BYTES as u64) + 1);
-                let mut buf = Vec::with_capacity(uncomp_size.min(64 * 1024));
+                let mut decoder = DeflateDecoder::new(comp_slice).take((entry_limit as u64) + 1);
+                let mut buf = Vec::with_capacity(uncomp_size.min(64 * 1024).min(entry_limit));
                 decoder
                     .read_to_end(&mut buf)
                     .map_err(|e| format!("Deflate decode failed for {name}: {e}"))?;
-                if buf.len() > MAX_ZIP_ENTRY_BYTES {
+                if buf.len() > entry_limit {
                     return Err(format!(
                         "Deflate output for {name} exceeds {} byte limit",
-                        MAX_ZIP_ENTRY_BYTES
+                        entry_limit
                     ));
                 }
                 buf
             }
             other => return Err(format!("Unsupported ZIP compression method {other}")),
         };
+        total_bytes = total_bytes
+            .checked_add(payload.len())
+            .filter(|&t| t <= MAX_PYXEL_TOTAL_ZIP_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "ZIP cumulative uncompressed size exceeds {} byte limit",
+                    MAX_PYXEL_TOTAL_ZIP_BYTES
+                )
+            })?;
         if crc32(&payload) != expected_crc {
             return Err(format!("CRC-32 mismatch for {name}"));
         }
@@ -1410,5 +1523,126 @@ pub(crate) mod tests {
         let re = import_pyxel_bytes(&exported, "re").unwrap();
         let after = re.layers.composite_layers(&re.tile_palette);
         assert_eq!(before.as_bytes(), after.as_bytes());
+    }
+
+    #[test]
+    fn unpack_zip_rejects_duplicate_local_header_offsets_and_zip_bombs() {
+        let valid = pack_zip(&[("docData.json", b"{}")]).unwrap();
+        let eocd = valid.len() - 22;
+        let cd_offset = read_u32_le(&valid, eocd + 16).unwrap() as usize;
+        let cd_record = &valid[cd_offset..eocd];
+        let mut dup = valid[..cd_offset].to_vec();
+        dup.extend_from_slice(cd_record);
+        dup.extend_from_slice(cd_record);
+        let new_cd_size = (dup.len() - cd_offset) as u32;
+        dup.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        dup.extend_from_slice(&0u16.to_le_bytes());
+        dup.extend_from_slice(&0u16.to_le_bytes());
+        dup.extend_from_slice(&2u16.to_le_bytes());
+        dup.extend_from_slice(&2u16.to_le_bytes());
+        dup.extend_from_slice(&new_cd_size.to_le_bytes());
+        dup.extend_from_slice(&(cd_offset as u32).to_le_bytes());
+        dup.extend_from_slice(&0u16.to_le_bytes());
+        assert!(unpack_zip(&dup).is_err());
+
+        // Cumulative ZIP bomb: 5 distinct 110 MiB DEFLATE entries = 550 MiB > 512 MiB
+        // (each entry is < 128 MiB MAX_ZIP_ENTRY_BYTES, so only cumulative limit catches it).
+        let chunk = vec![0u8; 110 * 1024 * 1024];
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&chunk).unwrap();
+        let comp = enc.finish().unwrap();
+        let crc = crc32(&chunk);
+        drop(chunk);
+
+        let mut bomb = Vec::new();
+        let mut cd = Vec::new();
+        for i in 0..5u16 {
+            let name = format!("f{i}.bin");
+            let name_bytes = name.as_bytes();
+            let local_off = bomb.len() as u32;
+            bomb.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            bomb.extend_from_slice(&20u16.to_le_bytes());
+            bomb.extend_from_slice(&0u16.to_le_bytes());
+            bomb.extend_from_slice(&8u16.to_le_bytes());
+            bomb.extend_from_slice(&0u32.to_le_bytes());
+            bomb.extend_from_slice(&crc.to_le_bytes());
+            bomb.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            bomb.extend_from_slice(&((110 * 1024 * 1024) as u32).to_le_bytes());
+            bomb.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            bomb.extend_from_slice(&0u16.to_le_bytes());
+            bomb.extend_from_slice(name_bytes);
+            bomb.extend_from_slice(&comp);
+
+            cd.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&8u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&((110 * 1024 * 1024) as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = bomb.len() as u32;
+        let cd_size = cd.len() as u32;
+        bomb.extend_from_slice(&cd);
+        bomb.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        bomb.extend_from_slice(&0u16.to_le_bytes());
+        bomb.extend_from_slice(&0u16.to_le_bytes());
+        bomb.extend_from_slice(&5u16.to_le_bytes());
+        bomb.extend_from_slice(&5u16.to_le_bytes());
+        bomb.extend_from_slice(&cd_size.to_le_bytes());
+        bomb.extend_from_slice(&cd_offset.to_le_bytes());
+        bomb.extend_from_slice(&0u16.to_le_bytes());
+        assert!(unpack_zip(&bomb).is_err());
+    }
+
+    #[test]
+    fn import_pyxel_bytes_rejects_oversized_metadata_without_allocating() {
+        let cases = [
+            // width > 16384
+            serde_json::json!({
+                "canvas": { "width": 16385, "height": 1, "tileWidth": 16, "tileHeight": 16, "layers": {} },
+                "tileset": { "numTiles": 0 },
+                "animations": {}
+            }),
+            // w * h > 67_108_864
+            serde_json::json!({
+                "canvas": { "width": 16384, "height": 8192, "tileWidth": 16, "tileHeight": 16, "layers": {} },
+                "tileset": { "numTiles": 0 },
+                "animations": {}
+            }),
+            // tileWidth > 1024
+            serde_json::json!({
+                "canvas": { "width": 16, "height": 16, "tileWidth": 1025, "tileHeight": 16, "layers": {} },
+                "tileset": { "numTiles": 0 },
+                "animations": {}
+            }),
+            // numTiles > 16384
+            serde_json::json!({
+                "canvas": { "width": 16, "height": 16, "tileWidth": 16, "tileHeight": 16, "layers": {} },
+                "tileset": { "numTiles": 16385 },
+                "animations": {}
+            }),
+            // anim.length > 4096
+            serde_json::json!({
+                "canvas": { "width": 16, "height": 16, "tileWidth": 16, "tileHeight": 16, "layers": {} },
+                "tileset": { "numTiles": 0 },
+                "animations": { "0": { "name": "TooLong", "baseTile": 0, "length": 4097 } }
+            }),
+        ];
+        for doc in cases {
+            let doc_bytes = serde_json::to_vec(&doc).unwrap();
+            let zip = pack_zip(&[("docData.json", &doc_bytes)]).unwrap();
+            assert!(import_pyxel_bytes(&zip, "bomb").is_err());
+        }
     }
 }

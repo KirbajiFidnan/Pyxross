@@ -11,6 +11,7 @@ pub mod project;
 pub mod selection;
 pub mod tilemap;
 pub mod vision;
+pub mod workflow;
 
 use serde_json::{json, Value};
 
@@ -36,6 +37,7 @@ pub fn all_tool_defs() -> Vec<ToolDef> {
     defs.extend(io_tools::defs());
     defs.extend(editor::defs());
     defs.extend(assist::defs());
+    defs.extend(workflow::defs());
     defs
 }
 
@@ -77,6 +79,9 @@ pub fn dispatch_tool(
         return res;
     }
     if let Some(res) = assist::handle(store, name, args) {
+        return res;
+    }
+    if let Some(res) = workflow::handle(store, name, args) {
         return res;
     }
     (ToolCallResult::error(format!("Unknown tool: {name}")), false)
